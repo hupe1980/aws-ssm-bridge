@@ -422,7 +422,12 @@ async fn forwarding_recovery_keeps_address_but_drops_old_sockets() {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
     };
-    let gateway = MockGateway::scripted(vec![Behaviour::SmuxDrop, Behaviour::SmuxEcho]).await;
+    let gateway = MockGateway::scripted(vec![
+        Behaviour::SmuxDrop,
+        Behaviour::SmuxDrop,
+        Behaviour::SmuxEcho,
+    ])
+    .await;
     let api = MockSsmApi::start(gateway.url()).await;
     let manager = manager_for(&api);
     let mut config = reconnect_config();
@@ -438,9 +443,12 @@ async fn forwarding_recovery_keeps_address_but_drops_old_sockets() {
         tokio::spawn(async move { route.forward_reconnecting(&manager, config, stop).await });
     tokio::time::timeout(Duration::from_secs(8), async {
         state
-            .wait_for(|s| *s == ForwardState::Accepting)
+            .wait_for(|s| s.state == ForwardState::Accepting)
             .await
             .unwrap();
+        let delayed = state.clone();
+        let first = *delayed.borrow();
+        assert_eq!((first.local_addr, first.generation), (addr, 1));
         let mut old = Vec::new();
         for _ in 0..8 {
             old.push(TcpStream::connect(addr).await.unwrap());
@@ -451,9 +459,19 @@ async fn forwarding_recovery_keeps_address_but_drops_old_sockets() {
             assert!(matches!(client.read(&mut buf).await, Ok(0) | Err(_)));
         }
         state
-            .wait_for(|s| *s == ForwardState::Accepting)
+            .wait_for(|s| s.state == ForwardState::Accepting)
             .await
             .unwrap();
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        second.write_all(b"second").await.unwrap();
+        assert!(matches!(second.read(&mut buf).await, Ok(0) | Err(_)));
+        state.wait_for(|s| s.generation == 3).await.unwrap();
+        let latest = *delayed.borrow();
+        assert_eq!(latest.generation, first.generation + 2);
+        assert_eq!(
+            (latest.local_addr, latest.state),
+            (addr, ForwardState::Accepting)
+        );
         let mut new = Vec::new();
         for i in 0..8u8 {
             let mut socket = TcpStream::connect(addr).await.unwrap();
@@ -466,10 +484,10 @@ async fn forwarding_recovery_keeps_address_but_drops_old_sockets() {
         }
         shutdown.shutdown();
         task.await.unwrap().unwrap();
-        assert_eq!(*state.borrow(), ForwardState::Stopped);
+        assert_eq!(state.borrow().state, ForwardState::Stopped);
         TcpListener::bind(addr).await.unwrap();
         let calls = api.calls().await;
-        assert_eq!(calls.started.len(), 2);
+        assert_eq!(calls.started.len(), 3);
         assert!(calls.resumed.is_empty());
         assert_eq!(calls.terminated, calls.started);
     })
@@ -553,13 +571,13 @@ async fn recovery_rejects_queued_work_and_can_stop_before_ready() {
         tokio::spawn(async move { route.forward_reconnecting(&manager, config, stop).await });
     tokio::time::timeout(Duration::from_secs(4), async {
         state
-            .wait_for(|s| *s == ForwardState::Accepting)
+            .wait_for(|s| s.state == ForwardState::Accepting)
             .await
             .unwrap();
         let mut old = TcpStream::connect(addr).await.unwrap();
         old.write_all(b"old").await.unwrap();
         state
-            .wait_for(|s| *s == ForwardState::Recovering)
+            .wait_for(|s| s.state == ForwardState::Recovering)
             .await
             .unwrap();
         while gateway.observed().await.connections < 2 {
@@ -572,7 +590,7 @@ async fn recovery_rejects_queued_work_and_can_stop_before_ready() {
         assert!(closed.is_err());
         shutdown.shutdown();
         task.await.unwrap().unwrap();
-        assert_eq!(*state.borrow(), ForwardState::Stopped);
+        assert_eq!(state.borrow().state, ForwardState::Stopped);
         TcpListener::bind(addr).await.unwrap();
         let calls = api.calls().await;
         assert_eq!(calls.started.len(), 2);
@@ -637,7 +655,7 @@ async fn denied_replacement_stops_forwarding() {
         tokio::spawn(async move { route.forward_reconnecting(&manager, config, stop).await });
     tokio::time::timeout(Duration::from_secs(4), async {
         state
-            .wait_for(|s| *s == ForwardState::Accepting)
+            .wait_for(|s| s.state == ForwardState::Accepting)
             .await
             .unwrap();
         let mut old = TcpStream::connect(addr).await.unwrap();
@@ -649,7 +667,7 @@ async fn denied_replacement_stops_forwarding() {
             "{error}"
         );
         assert!(!error.contains("CANARY"));
-        assert_eq!(*state.borrow(), ForwardState::Stopped);
+        assert_eq!(state.borrow().state, ForwardState::Stopped);
         TcpListener::bind(addr).await.unwrap();
         let calls = api.calls().await;
         assert_eq!(calls.started.len(), 1);
@@ -752,16 +770,94 @@ async fn stopping_during_first_route_setup_releases_before_rebind() {
             o.open_message.is_some()
         })
         .await;
-    assert_eq!(*state.borrow(), ForwardState::Starting);
+    assert_eq!(state.borrow().state, ForwardState::Starting);
     shutdown.shutdown();
     tokio::time::timeout(Duration::from_secs(3), task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(*state.borrow(), ForwardState::Stopped);
+    assert_eq!(state.borrow().state, ForwardState::Stopped);
     let _listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     let calls = api.calls().await;
     assert_eq!(calls.started.len(), 1);
     assert_eq!(calls.terminated, calls.started);
+}
+
+#[tokio::test]
+async fn stopped_listener_releases_late_start_once() {
+    use aws_ssm_bridge::{
+        documents::PortForwardingSession, DocumentSpec, ForwardState, PortForwarder, ShutdownSignal,
+    };
+    let api = MockSsmApi::with_resume("ws://127.0.0.1:1".into(), Resumable::LateStart).await;
+    let manager = manager_for(&api);
+    let mut config = reconnect_config();
+    config.session.document = Some(DocumentSpec::new(&PortForwardingSession::new(5432)));
+    let route = PortForwarder::bind(Default::default()).await.unwrap();
+    let state = route.subscribe();
+    let shutdown = ShutdownSignal::new();
+    let stop = shutdown.clone();
+    let task =
+        tokio::spawn(async move { route.forward_reconnecting(&manager, config, stop).await });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while api.calls().await.started.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        shutdown.shutdown();
+        task.await.unwrap().unwrap();
+        let last = *state.borrow();
+        assert_eq!((last.state, last.generation), (ForwardState::Stopped, 0));
+        let _bound = tokio::net::TcpListener::bind(last.local_addr)
+            .await
+            .unwrap();
+        while api.calls().await.terminated.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let calls = api.calls().await;
+        assert_eq!(calls.started, calls.terminated);
+        assert_eq!(*state.borrow(), last);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn denied_retirement_is_terminal_and_visible() {
+    use aws_ssm_bridge::{
+        documents::PortForwardingSession, DocumentSpec, ForwardState, PortForwarder, ReleaseState,
+        ShutdownSignal,
+    };
+    let gateway = MockGateway::start(Behaviour::SmuxEcho).await;
+    let api = MockSsmApi::with_resume(gateway.url(), Resumable::DenyRelease).await;
+    let manager = manager_for(&api);
+    let mut config = reconnect_config();
+    config.session.document = Some(DocumentSpec::new(&PortForwardingSession::new(5432)));
+    let route = PortForwarder::bind(Default::default()).await.unwrap();
+    let mut state = route.subscribe();
+    let shutdown = ShutdownSignal::new();
+    let stop = shutdown.clone();
+    let task =
+        tokio::spawn(async move { route.forward_reconnecting(&manager, config, stop).await });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        state
+            .wait_for(|s| s.state == ForwardState::Accepting)
+            .await
+            .unwrap();
+        shutdown.shutdown();
+        let err = task.await.unwrap().unwrap_err().failure();
+        assert_eq!((err.operation, err.class), ("terminate", "permission"));
+        shutdown.shutdown();
+        let last = *state.borrow();
+        assert_eq!(
+            (last.state, last.release),
+            (ForwardState::Stopped, ReleaseState::Failed)
+        );
+        let _bound = tokio::net::TcpListener::bind(last.local_addr)
+            .await
+            .unwrap();
+        let calls = api.calls().await;
+        assert_eq!(calls.started, calls.terminated);
+    })
+    .await
+    .unwrap();
 }

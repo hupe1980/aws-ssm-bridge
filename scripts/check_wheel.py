@@ -18,7 +18,13 @@ class MockSSM(BaseHTTPRequestHandler):
         self.server.calls.append(action)
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(request)
-        if action == "StartSession":
+        if request.get("Target") == "failure-":
+            self.close_connection = True
+            return
+        if request.get("Target", "").startswith("failure-"):
+            self.send_response(403)
+            result = {"__type": request["Target"][8:], "message": "PEER_CANARY"}
+        elif action == "StartSession":
             self.send_response(200)
             result = dict(SessionId="mock", TokenValue="TOKEN_CANARY",
                           StreamUrl="ws://127.0.0.1:1/?secret=URL_CANARY")
@@ -31,6 +37,8 @@ class MockSSM(BaseHTTPRequestHandler):
 
 
 async def check():
+    assert bridge.SsmTimeoutError().failure.category == "timeout"
+    assert bridge.SsmClosedError().failure.category == "closed"
     for name in bridge.__all__:
         assert hasattr(bridge, name), name
     for func in [bridge.SessionManager.run_command, bridge.run_command]:
@@ -42,12 +50,46 @@ async def check():
     for name in ("output", "exit_code", "outcome", "success", "failure", "cleanup_error"):
         assert hasattr(bridge.CommandResult, name), name
     manager = await bridge.SessionManager.new(region="us-east-1")
+    for code, category in [
+        ("AccessDeniedException", "permission"), ("TargetNotConnected", "unavailable"),
+        ("ThrottlingException", "transient"), ("FutureCode", "service"),
+        ("bad CANARY", "transport"), ("x" * 65, "transport"), ("", "transport"),
+    ]:
+        try:
+            await manager.stream_command("failure-" + code, "COMMAND_CANARY")
+        except bridge.SsmAwsError as exc:
+            detail = exc.failure
+            assert detail.operation == "start" and detail.category == category, detail
+            assert detail.code == (None if category == "transport" else code)
+            assert detail.cleanup is None
+        else:
+            raise AssertionError("start should fail")
+    assert server.calls == ["StartSession"] * 7, "automatic replay"
+    route = await bridge.PortForwarder.bind()
+    first = route.snapshot
+    assert (first.generation, first.state, first.local_addr) == (0, "starting", route.address)
+    try:
+        await route.forward_reconnecting(manager, "TARGET_CANARY", 5432)
+    except bridge.SsmError as exc:
+        assert exc.failure.cleanup.category == "permission"
+    else:
+        raise AssertionError("forwarding should fail")
+    route.stop()
+    route.stop()
+    stopped = await asyncio.wait_for(route.changed(first), 2)
+    assert (stopped.generation, stopped.state, stopped.release) == (0, "stopped", "failed")
+    assert server.calls[-2:] == ["StartSession", "TerminateSession"]
+    server.calls.clear()
+    server.requests.clear()
     for index in range(REQUESTS):
         run = bridge.run_command if index == 1 else manager.run_command
         try:
-            await run(f"i-mock-{index}", "COMMAND_CANARY",
+            await run(f"TARGET_CANARY-{index}", "COMMAND_CANARY",
                       document_name="Team-Command" if index else None)
         except bridge.SsmError as exc:
+            assert exc.failure.operation == "upgrade" and exc.failure.category == "policy"
+            assert exc.failure.cleanup.operation == "terminate"
+            assert exc.failure.cleanup.code == "AccessDeniedException"
             assert "CANARY" not in repr(exc)
             assert "TerminateSession" in str(exc) and "AccessDenied" in str(exc), exc
             assert "check IAM" in str(exc) and "wss" in str(exc), exc
@@ -69,6 +111,7 @@ if __name__ == "__main__":
         assert b"starting SSM session" in run.stderr, "missing trace capture"
         sys.exit(0)
 
+    os.environ["AWS_MAX_ATTEMPTS"] = "3"
     bridge.configure_logging()
     with HTTPServer(("127.0.0.1", 0), MockSSM) as server:
         server.calls, server.requests = [], []

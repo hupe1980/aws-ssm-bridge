@@ -637,6 +637,7 @@ mod tests {
     #[test]
     fn only_service_throttling_counts_as_throttling() {
         let service = |code: &str| Error::Aws {
+            operation: "StartSession",
             code: Some(code.into()),
             message: String::new(),
         };

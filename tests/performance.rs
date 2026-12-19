@@ -164,3 +164,66 @@ async fn mixed_traffic() {
         .await
         .expect("loopback trial stalled");
 }
+
+/// Measure one bounded capture per sample. For first-byte timing install the
+/// same metric probe in both builds as described in benches/README.md.
+#[tokio::test]
+#[ignore = "paired command benchmark"]
+async fn command_capture() {
+    use aws_ssm_bridge::{CommandOptions, SessionManager};
+    use common::ssm_api::MockSsmApi;
+    use std::sync::Mutex;
+
+    struct Probe(Arc<Mutex<Vec<Duration>>>);
+    impl MetricsRecorder for Probe {
+        fn histogram(&self, name: &str, value: f64) {
+            if name == names::COMMAND_FIRST_BYTE_SECONDS {
+                self.0.lock().unwrap().push(Duration::from_secs_f64(value));
+            }
+        }
+    }
+    const PAYLOAD: &[u8] = &[42; 4096];
+    let gateway = MockGateway::start(Behaviour::Command(PAYLOAD, Some(0), false)).await;
+    let api = MockSsmApi::start(gateway.url()).await;
+    let sdk = aws_config::SdkConfig::builder()
+        .behavior_version(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new("eu-central-1"))
+        .credentials_provider(
+            aws_credential_types::provider::SharedCredentialsProvider::new(
+                aws_credential_types::Credentials::new("AKIDEXAMPLE", "secret", None, None, "test"),
+            ),
+        )
+        .endpoint_url(api.endpoint_url())
+        .build();
+    let manager = SessionManager::from_conf(&sdk);
+    let sample = Arc::new(Mutex::new(Vec::new()));
+    assert!(metrics::register(Box::new(Probe(sample.clone()))).is_ok());
+
+    let mut elapsed = Duration::ZERO;
+    for _ in 0..1000 {
+        let config = SessionConfig {
+            endpoint_policy: EndpointPolicy::AllowAny,
+            ..SessionConfig::new("mock")
+        };
+        let now = Instant::now();
+
+        let result = manager
+            .run_command_with(config, "probe", CommandOptions::default())
+            .await
+            .unwrap();
+        elapsed += now.elapsed();
+        assert!(result.success());
+        assert_eq!(result.output.as_ref(), PAYLOAD);
+    }
+    let calls = api.calls().await;
+    let mut first = sample.lock().unwrap();
+    assert_eq!(first.len(), 1000);
+    assert_eq!(calls.started.len(), 1000);
+    assert_eq!(calls.started, calls.terminated);
+    first.sort_unstable();
+    println!(
+        "COMMAND {} {}",
+        first[949].as_nanos(),
+        4096000.0 / elapsed.as_secs_f64()
+    );
+}

@@ -10,6 +10,7 @@ While the version stays below `1.0.0`, a minor bump may contain breaking changes
 
 ### Breaking changes
 
+- Rust `Error::Aws` includes the operation. Command diagnostics use `Failure` fields. Forwarder subscriptions return `ForwardSnapshot` with state, generation, address and release outcome.
 - Rust session, pool and recovery configs have new fields. Use constructors or struct update syntax with defaults. Match `PoolStats` with `..`. A shared pacer removes the unwind-safety guarantees of `PoolConfig`.
 - Handle `NegotiatedSessionType::NonInteractiveCommands` in exhaustive matches. The numeric value of `Port` changed. Use the named variant.
 - Python `run_command` returns a `CommandResult`. Check `success` before decoding `output`.
@@ -19,6 +20,7 @@ While the version stays below `1.0.0`, a minor bump may contain breaking changes
 
 ### Added
 
+- Rust and Python command streams preserve channel labels and report delivered bytes. Python `forward_port` scopes a reconnecting listener to an async context.
 - Choose either MIT or Apache-2.0 for the Rust crate and Python package.
 - Rust and Python command capture with explicit document selection, a deadline, byte limit, exit status and cleanup result.
 - Recovery status subscriptions, stable listeners across tunnel replacement, shared fleet start pacing and explicit pool reaping.
@@ -26,6 +28,8 @@ While the version stays below `1.0.0`, a minor bump may contain breaking changes
 
 ### Fixed
 
+- A cancelled start now releases a session ID received before the request deadline. Startup logs omit the target and session ID.
+- Disable SDK retries on non-idempotent session starts.
 - Request separate output and status on the AWS command document. Recognize already-ended sessions during cleanup after a remote close.
 - Resume idle shells even when the gateway sends no new publication signal.
 - Read the SSM agent’s `EXIT_CODE: N` status frame. Reject conflicting statuses, sequence gaps and abnormal closes.

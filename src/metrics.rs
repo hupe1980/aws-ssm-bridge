@@ -80,6 +80,8 @@ pub mod names {
     pub const RETRANSMISSIONS: &str = "ssm_retransmissions_total";
     /// Acknowledgements received from the agent (counter).
     pub const ACKS_RECEIVED: &str = "ssm_acks_received_total";
+    /// Time from command invocation to first collected data, in seconds.
+    pub const COMMAND_FIRST_BYTE_SECONDS: &str = "ssm_command_first_byte_seconds";
     /// Smoothed round-trip time, in seconds (histogram).
     pub const RTT_SECONDS: &str = "ssm_rtt_seconds";
     /// Agent handshake duration, in seconds (histogram).
@@ -129,7 +131,11 @@ mod tests {
             assert!(name.starts_with("ssm_"), "{name}");
             assert!(name.ends_with("_total"), "{name}");
         }
-        for name in [names::RTT_SECONDS, names::HANDSHAKE_SECONDS] {
+        for name in [
+            names::COMMAND_FIRST_BYTE_SECONDS,
+            names::RTT_SECONDS,
+            names::HANDSHAKE_SECONDS,
+        ] {
             assert!(name.ends_with("_seconds"), "{name}");
         }
     }

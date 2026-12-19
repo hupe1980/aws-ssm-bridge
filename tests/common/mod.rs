@@ -24,6 +24,8 @@ use tokio_tungstenite::tungstenite::Message;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Behaviour {
     /// Emit immediate output and optional status before closing. A held socket simulates a timeout.
+    MixedCommand,
+    LargeCommand,
     CommandGap,
     CommandErrorClose,
     Command(&'static [u8], Option<i32>, bool),
@@ -353,13 +355,28 @@ where
         .is_ok()
 }
 
+// Drain pending acknowledgements before dropping TCP. A reset would race
+// delivery of the final WebSocket close frame.
+async fn drain_close<E>(
+    source: &mut (impl futures_util::Stream<Item = Result<Message, E>> + Unpin),
+) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(Ok(message)) = source.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 async fn serve<S>(
     ws: tokio_tungstenite::WebSocketStream<S>,
     behaviour: Behaviour,
     observed: Arc<Mutex<Observed>>,
     sequence: Arc<std::sync::atomic::AtomicI64>,
 ) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sink, mut source) = ws.split();
     // A resumed channel continues the agent's numbering; any other connection is
@@ -424,9 +441,11 @@ async fn serve<S>(
             | Behaviour::SmuxDrop
             | Behaviour::SmuxFlood
             | Behaviour::SmuxBadFrame => "Port",
-            Behaviour::Command(..) | Behaviour::CommandGap | Behaviour::CommandErrorClose => {
-                "NonInteractiveCommands"
-            }
+            Behaviour::MixedCommand
+            | Behaviour::LargeCommand
+            | Behaviour::Command(..)
+            | Behaviour::CommandGap
+            | Behaviour::CommandErrorClose => "NonInteractiveCommands",
             _ => "Standard_Stream",
         };
         let mut request = serde_json::json!({
@@ -600,9 +619,59 @@ async fn serve<S>(
                                 })
                             };
                             let _ = sink.send(Message::Close(frame)).await;
+                            drain_close(&mut source).await;
                             return;
                         }
-                        if let Behaviour::Command(bytes, status, hold) = behaviour {
+                        if behaviour == Behaviour::MixedCommand {
+                            for (kind, bytes) in [
+                                (PayloadType::Output, &b"EXIT_CODE: 7\0\xc3"[..]),
+                                (PayloadType::StdErr, b"err"),
+                                (PayloadType::Output, b"\xa9"),
+                            ] {
+                                send(&mut sink, next_sequence!(), kind, Bytes::from_static(bytes))
+                                    .await;
+                            }
+                        }
+                        if behaviour == Behaviour::LargeCommand {
+                            // Drain client acknowledgements so the server socket stays writable.
+                            let (mut sink2, mut source2) = (sink, source);
+                            let drain = tokio::spawn(async move {
+                                while let Some(Ok(_)) = source2.next().await {}
+                            });
+                            for index in 0..32768u32 {
+                                let mut block = [0u8; 4096];
+                                block[..4].copy_from_slice(&index.to_le_bytes());
+                                if !send(
+                                    &mut sink2,
+                                    next_sequence!(),
+                                    PayloadType::Output,
+                                    Bytes::copy_from_slice(&block),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                                if index % 32 == 31 {
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                }
+                            }
+                            send(
+                                &mut sink2,
+                                next_sequence!(),
+                                PayloadType::ExitCode,
+                                Bytes::from_static(b"EXIT_CODE: 0"),
+                            )
+                            .await;
+                            let _ = sink2.send(Message::Close(None)).await;
+                            let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+                            return;
+                        }
+                        let command = if behaviour == Behaviour::MixedCommand {
+                            Behaviour::Command(b"", Some(0), false)
+                        } else {
+                            behaviour
+                        };
+                        if let Behaviour::Command(bytes, status, hold) = command {
                             if !bytes.is_empty() {
                                 send(
                                     &mut sink,
@@ -629,6 +698,7 @@ async fn serve<S>(
                                 }
                             }
                             let _ = sink.send(Message::Close(None)).await;
+                            drain_close(&mut source).await;
                             return;
                         }
                         match behaviour {

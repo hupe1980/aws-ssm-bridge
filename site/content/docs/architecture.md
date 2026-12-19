@@ -197,7 +197,10 @@ Set `ReconnectConfig::allow_replacement` only when starting a fresh process is
 safe. Expiry can then start a new generation. A denied resume remains terminal.
 Use `PortForwarder::forward_reconnecting` for a stable listener with replacement
 enabled. Existing sockets close on route loss. Clients must reconnect after
-`subscribe()` reports the new route ready.
+`subscribe()` reports an accepting snapshot. A listener starts at generation
+zero. Each accepting route advances it once. Compare generations even if both
+snapshots say accepting. A slow observer may miss the recovering state.
+Check `release` after stop and await the forwarding task for the error details.
 
 Not every recoverable close is worth resuming: `CloseReason::is_resumable()`
 excludes `DeliveryFailed`, where the agent has already spent its retransmission

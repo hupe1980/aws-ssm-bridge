@@ -125,7 +125,7 @@ impl EndpointPolicy {
     /// Check a stream URL against this policy.
     pub(crate) fn validate(self, raw: &str) -> Result<()> {
         let url = url::Url::parse(raw)
-            .map_err(|e| Error::Config(format!("stream URL is not a valid URL: {e}")))?;
+            .map_err(|e| Error::Endpoint(format!("stream URL is not a valid URL: {e}")))?;
 
         if !url.username().is_empty()
             || url.password().is_some()
@@ -134,18 +134,20 @@ impl EndpointPolicy {
                 .bytes()
                 .any(|b| b.is_ascii_control() || b == b'\\' || b == b' ')
         {
-            return Err(Error::Config(
+            return Err(Error::Endpoint(
                 "invalid stream URL authority or fragment".into(),
             ));
         }
         if self == EndpointPolicy::AllowAny {
             return match url.scheme() {
                 "ws" | "wss" => Ok(()),
-                _ => Err(Error::Config("stream URL scheme must be ws or wss".into())),
+                _ => Err(Error::Endpoint(
+                    "stream URL scheme must be ws or wss".into(),
+                )),
             };
         }
         if url.scheme() != "wss" || url.port_or_known_default() != Some(443) {
-            return Err(Error::Config(
+            return Err(Error::Endpoint(
                 "stream URL must use wss:// on port 443".into(),
             ));
         }
@@ -174,7 +176,7 @@ impl EndpointPolicy {
                 && region.ends_with(|c: char| c.is_ascii_digit())
         });
         if !approved {
-            return Err(Error::Config(
+            return Err(Error::Endpoint(
                 "expected an AWS SSM messages endpoint; verify region and PrivateLink DNS".into(),
             ));
         }
@@ -1202,7 +1204,9 @@ async fn deliver(
             }
             let payload = decrypt_if_needed(state, &message)?;
             // Avoid retaining the frame header or a larger WebSocket backing buffer.
-            state.core.emit_output(Bytes::copy_from_slice(&payload));
+            state
+                .core
+                .emit_output(message.payload_type, Bytes::copy_from_slice(&payload));
             Ok(())
         }
 

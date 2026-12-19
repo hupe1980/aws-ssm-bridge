@@ -216,9 +216,9 @@ impl SessionCore {
             metrics::counter(names::DELIVERY_FAILURES, 1);
         }
         if reason == CloseReason::Terminated {
-            info!(session_id = %self.session_id, "session terminated");
+            info!("session terminated");
         } else {
-            warn!(session_id = %self.session_id, %reason, "session ended");
+            warn!(%reason, "session ended");
         }
         metrics::counter(names::SESSIONS_ENDED, 1);
 
@@ -300,8 +300,8 @@ impl SessionCore {
         notified
     }
 
-    pub(crate) fn emit_output(&self, data: Bytes) {
-        if !self.fanout.send(data) {
+    pub(crate) fn emit_output(&self, kind: crate::binary_protocol::PayloadType, data: Bytes) {
+        if !self.fanout.send_frame(kind, data) {
             self.close(CloseReason::Protocol(
                 "session output byte budget exhausted".into(),
             ));
@@ -847,13 +847,8 @@ impl Session {
     /// ready — but port forwarding and anything that must not race the
     /// handshake should await it explicitly.
     pub async fn wait_ready(&self) -> Result<()> {
-        let error = tokio::select! {
-            biased;
-            () = self.core.wait_sendable() => {
-                if self.core.is_sendable() && !self.is_closed() { return Ok(()); }
-                self.closed_error()
-            }
-            _ = tokio::time::sleep_until(self.ready_deadline) => Error::Timeout(self.config.ready_timeout),
+        let Err(error) = self.await_ready().await else {
+            return Ok(());
         };
         match self.terminate().await {
             Ok(()) => Err(error),
@@ -864,11 +859,23 @@ impl Session {
         }
     }
 
+    // Forwarding owns release even when the handshake is cancelled.
+    pub(crate) async fn await_ready(&self) -> Result<()> {
+        Err(tokio::select! {
+            biased;
+            () = self.core.wait_sendable() => {
+                if self.core.is_sendable() && !self.is_closed() { return Ok(()); }
+                self.closed_error()
+            }
+            _ = tokio::time::sleep_until(self.ready_deadline) => Error::Timeout(self.config.ready_timeout),
+        })
+    }
+
     // A caller which has not yet received the handle cannot release it on
     // cancellation. Only use this for ownership transfer, never a borrowed wait.
     pub(crate) async fn wait_owned_ready(&self) -> Result<()> {
         let mut guard = self.ssm.as_ref().map(|client| PendingStart {
-            client,
+            client: client.clone(),
             id: Some(self.id().to_owned()),
         });
         let result = self.wait_ready().await;
@@ -976,7 +983,12 @@ impl Session {
         match outcome {
             Ok(()) => Ok(()),
             Err(Error::Timeout(duration)) => Err(Error::Timeout(*duration)),
-            Err(Error::Aws { message, code }) => Err(Error::Aws {
+            Err(Error::Aws {
+                message,
+                code,
+                operation,
+            }) => Err(Error::Aws {
+                operation,
                 message: message.clone(),
                 code: code.clone(),
             }),
@@ -1011,15 +1023,15 @@ async fn release(ssm: &aws_sdk_ssm::Client, id: &str, agent_closed: bool) -> Res
 }
 
 // Cancellation after receiving an ID must not leave the remote session unattended.
-pub(crate) struct PendingStart<'a> {
-    client: &'a Arc<aws_sdk_ssm::Client>,
+struct PendingStart {
+    client: Arc<aws_sdk_ssm::Client>,
     pub(crate) id: Option<String>,
 }
 
-impl Drop for PendingStart<'_> {
+impl Drop for PendingStart {
     fn drop(&mut self) {
         if let (Some(id), Ok(rt)) = (self.id.take(), tokio::runtime::Handle::try_current()) {
-            let client = Arc::clone(self.client);
+            let client = Arc::clone(&self.client);
             rt.spawn(async move {
                 if release(&client, &id, false).await.is_err() {
                     warn!("cancelled start could not release the AWS session");
@@ -1140,11 +1152,7 @@ impl SessionManager {
     pub async fn start_session(&self, config: SessionConfig) -> Result<Session> {
         config.validate()?;
 
-        info!(
-            target = %config.target,
-            document = config.document.as_ref().map(|d| d.name.as_str()).unwrap_or("<shell>"),
-            "starting SSM session"
-        );
+        info!("starting SSM session");
 
         let deadline = tokio::time::Instant::now() + config.ready_timeout;
         let mut request = self.ssm.start_session().target(&config.target);
@@ -1164,18 +1172,36 @@ impl SessionManager {
             request = request.reason(reason);
         }
 
-        let response = tokio::time::timeout_at(deadline, request.send())
-            .await
-            .map_err(|_| Error::Timeout(config.ready_timeout))?
-            .map_err(|e| Error::from(e).operation("StartSession"))?;
-
-        let session_id = response
-            .session_id()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| Error::aws("StartSession returned no session ID"))?
-            .to_owned();
-        let mut pending = self.guard(&session_id);
+        // A cancelled owner can no longer receive a late ID. Keep only the
+        // bounded control-plane request alive and return its guard with the ID.
         let budget = config.ready_timeout;
+        // StartSession has no idempotency token. A retry after dispatch can
+        // start a second process even if the first response was lost.
+        let request = request.customize().config_override(
+            aws_sdk_ssm::config::Builder::new()
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled()),
+        );
+        let client = self.ssm.clone();
+        let (response, session_id, mut pending) = tokio::spawn(async move {
+            let response = tokio::time::timeout_at(deadline, request.send())
+                .await
+                .map_err(|_| Error::Timeout(budget))?
+                .map_err(|e| Error::from(e).operation("StartSession"))?;
+            let id = response
+                .session_id()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    Error::aws("StartSession returned no session ID").operation("StartSession")
+                })?
+                .to_owned();
+            let pending = PendingStart {
+                client,
+                id: Some(id.clone()),
+            };
+            Ok::<_, Error>((response, id, pending))
+        })
+        .await
+        .map_err(|_| Error::transport("start task stopped"))??;
         let open = async {
             let stream_url = response
                 .stream_url()
@@ -1190,7 +1216,7 @@ impl SessionManager {
                     .to_owned(),
             );
 
-            info!(session_id = %session_id, "SSM session created");
+            info!("SSM session created");
 
             let continuity = Continuity::fresh(&config);
             Session::open(Opening {
@@ -1229,13 +1255,6 @@ impl SessionManager {
         }
     }
 
-    pub(crate) fn guard(&self, id: &str) -> PendingStart<'_> {
-        PendingStart {
-            client: &self.ssm,
-            id: Some(id.to_owned()),
-        }
-    }
-
     /// Start and wait for readiness with one deadline across the API and channel.
     pub async fn start_ready(&self, config: SessionConfig) -> Result<Session> {
         let session = self.start_session(config).await?;
@@ -1260,7 +1279,7 @@ impl SessionManager {
         continuity: Arc<Continuity>,
     ) -> Result<Option<Session>> {
         config.validate()?;
-        info!(%session_id, "resuming SSM session");
+        info!("resuming SSM session");
 
         let response = self
             .ssm
@@ -1517,7 +1536,10 @@ mod tests {
             Continuity::fresh(&SessionConfig::default()),
         );
         let mut output = core.subscribe();
-        core.emit_output(Bytes::from_static(b"hello"));
+        core.emit_output(
+            crate::binary_protocol::PayloadType::Output,
+            Bytes::from_static(b"hello"),
+        );
         core.close(CloseReason::Terminated);
 
         assert_eq!(output.next().await.unwrap(), Bytes::from_static(b"hello"));

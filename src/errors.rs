@@ -1,8 +1,7 @@
 //! Error types for `aws-ssm-bridge`.
 //!
 //! Every fallible operation returns [`Result<T>`], aliasing
-//! `std::result::Result<T, Error>`.  [`Error`] is a flat enum: there is one
-//! variant per failure domain and no nested error hierarchies to match through.
+//! `std::result::Result<T, Error>`. Use [`Error::failure`] for structured causes.
 
 use std::fmt;
 
@@ -21,6 +20,8 @@ pub enum Error {
     /// constructs from a bare message.
     #[error("AWS API error{}: {message}", .code.as_deref().map(|c| format!(" ({c})")).unwrap_or_default())]
     Aws {
+        /// API operation, independent of display text.
+        operation: &'static str,
         /// Human-readable description of the failure.
         message: String,
         /// Typed AWS service error code, when available.
@@ -47,6 +48,10 @@ pub enum Error {
     /// The session is not in a state that permits the requested operation.
     #[error("session closed: {0}")]
     SessionClosed(String),
+
+    /// The returned stream URL failed endpoint policy.
+    #[error("endpoint policy: {0}")]
+    Endpoint(String),
 
     /// Invalid configuration or arguments supplied by the caller.
     #[error("invalid configuration: {0}")]
@@ -77,6 +82,7 @@ impl Error {
     /// Construct an [`Error::Aws`] from a message with no typed service code.
     pub(crate) fn aws(message: impl Into<String>) -> Self {
         Error::Aws {
+            operation: "aws",
             message: message.into(),
             code: None,
         }
@@ -149,27 +155,120 @@ where
 {
     fn from(err: aws_smithy_runtime_api::client::result::SdkError<E, R>) -> Self {
         use aws_smithy_types::error::metadata::ProvideErrorMetadata;
-        let code = err.code().map(str::to_owned);
+        let code = err.code().filter(|c| valid_code(c)).map(str::to_owned);
         // Service text and SDK debug output may contain wire data or credentials.
         let message = match code.as_deref() {
             Some("AccessDenied" | "AccessDeniedException") => {
                 "check IAM grants for the operation and resource"
             }
             Some("TargetNotConnected") => "check target region, agent status and connectivity",
-            Some(c) if is_transient_aws_code(c) => "transient service failure; retry with backoff",
+            Some(c) if is_transient_aws_code(c) => "transient service failure",
             _ => "check the region, AWS identity and service connectivity",
         }
         .to_owned();
-        Error::Aws { message, code }
+        Error::Aws {
+            operation: "aws",
+            message,
+            code,
+        }
     }
 }
 
 impl Error {
-    pub(crate) fn operation(mut self, operation: &str) -> Self {
-        if let Self::Aws { message, .. } = &mut self {
+    pub(crate) fn operation(mut self, operation: &'static str) -> Self {
+        if let Self::Aws {
+            message,
+            operation: op,
+            ..
+        } = &mut self
+        {
+            *op = operation;
             *message = format!("{operation} failed. {message}");
         }
         self
+    }
+}
+
+fn valid_code(code: &str) -> bool {
+    (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Machine-readable evidence. No classification implies permission to replay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "python", pyo3::pyclass(frozen, skip_from_py_object))]
+pub struct Failure {
+    /// Stage of the operation.
+    pub operation: &'static str,
+    /// Stable category independent of display text.
+    pub class: &'static str,
+    /// Validated service code when present.
+    pub code: Option<String>,
+    /// Separate release failure, when known.
+    pub cleanup: Option<Box<Failure>>,
+}
+
+impl Failure {
+    pub(crate) fn new(operation: &'static str, class: &'static str) -> Self {
+        Self {
+            operation,
+            class,
+            code: None,
+            cleanup: None,
+        }
+    }
+}
+
+impl Error {
+    /// Inspect a failure without parsing service text or exposing request data.
+    pub fn failure(&self) -> Failure {
+        match self {
+            Self::Cleanup { primary, cleanup } => {
+                let mut report = primary.failure();
+                report.cleanup = Some(Box::new(cleanup.release_failure()));
+                report
+            }
+            Self::Aws {
+                operation, code, ..
+            } => {
+                let operation = match *operation {
+                    "StartSession" => "start",
+                    "ResumeSession" => "resume",
+                    "TerminateSession" => "terminate",
+                    _ => "aws",
+                };
+                let code = code.as_deref().filter(|c| valid_code(c));
+                let class = match code {
+                    Some("AccessDenied" | "AccessDeniedException" | "UnauthorizedOperation") => {
+                        "permission"
+                    }
+                    Some("TargetNotConnected") => "unavailable",
+                    Some("ValidationException" | "InvalidParameters") => "input",
+                    Some(c) if is_transient_aws_code(c) => "transient",
+                    Some(_) => "service",
+                    None => "transport",
+                };
+                Failure {
+                    code: code.map(str::to_owned),
+                    ..Failure::new(operation, class)
+                }
+            }
+            Self::Endpoint(_) => Failure::new("upgrade", "policy"),
+            Self::Config(_) => Failure::new("setup", "input"),
+            Self::Timeout(_) => Failure::new("open", "timeout"),
+            Self::Crypto(_) => Failure::new("handshake", "encryption"),
+            Self::Protocol(_) | Self::Serialization(_) => Failure::new("channel", "protocol"),
+            Self::SessionClosed(_) => Failure::new("channel", "closed"),
+            Self::Unsupported(_) => Failure::new("setup", "unsupported"),
+            Self::Io(_) | Self::Transport(_) => Failure::new("upgrade", "transport"),
+        }
+    }
+
+    pub(crate) fn release_failure(&self) -> Failure {
+        Failure {
+            operation: "terminate",
+            cleanup: None,
+            ..self.failure()
+        }
     }
 }
 
@@ -179,6 +278,7 @@ mod tests {
 
     fn aws_code(code: &str) -> Error {
         Error::Aws {
+            operation: "aws",
             message: "request failed".into(),
             code: Some(code.into()),
         }

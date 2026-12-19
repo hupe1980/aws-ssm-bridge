@@ -243,6 +243,14 @@ The adaptive RTO is a deliberate divergence: the reference implementation uses a
 fixed 200 ms, which retransmits constantly on a link whose round trip exceeds it.
 
 
+### Command channels
+
+The managed command helper requests separate streams. The reader labels
+type 1 data as stdout for that document and type 11 as stderr. Unclassified
+payloads, including ordinary output from custom documents, are combined.
+The order reflects the frames delivered by the agent. Independent pipes can
+flush at different times.
+
 ### Terminal integrity
 
 The [agent](https://github.com/aws/amazon-ssm-agent/blob/3f067584afc1/agent/session/shell/shell.go#L859-L873)

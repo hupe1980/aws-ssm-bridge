@@ -99,6 +99,34 @@ pub enum ForwardState {
     Stopped,
 }
 
+/// Remote release disposition for the most recent owned route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseState {
+    /// No owned session retired yet.
+    None,
+    /// Waiting for the service.
+    Pending,
+    /// The release completed.
+    Confirmed,
+    /// Release failed.
+    Failed,
+    /// Release could not be confirmed before the deadline or cancellation.
+    Unknown,
+}
+
+/// Latest listener state. Compare generations only within this listener.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForwardSnapshot {
+    /// Bound address, including the effective port.
+    pub local_addr: SocketAddr,
+    /// Current availability for new connections.
+    pub state: ForwardState,
+    /// Increments once per accepting route, including the first.
+    pub generation: u64,
+    /// Last release outcome.
+    pub release: ReleaseState,
+}
+
 /// A bound local port, ready to forward connections.
 ///
 /// [`bind`](Self::bind) claims the port and [`forward`](Self::forward) consumes
@@ -110,7 +138,7 @@ pub enum ForwardState {
 pub struct PortForwarder {
     config: PortForwardConfig,
     listener: TcpListener,
-    state: watch::Sender<ForwardState>,
+    state: watch::Sender<ForwardSnapshot>,
     local_addr: SocketAddr,
 }
 
@@ -127,7 +155,13 @@ impl PortForwarder {
         Ok(Self {
             config,
             listener,
-            state: watch::channel(ForwardState::Starting).0,
+            state: watch::channel(ForwardSnapshot {
+                local_addr,
+                state: ForwardState::Starting,
+                generation: 0,
+                release: ReleaseState::None,
+            })
+            .0,
             local_addr,
         })
     }
@@ -172,7 +206,7 @@ impl PortForwarder {
     }
 
     /// Observe the latest route state across generations.
-    pub fn subscribe(&self) -> watch::Receiver<ForwardState> {
+    pub fn subscribe(&self) -> watch::Receiver<ForwardSnapshot> {
         self.state.subscribe()
     }
 
@@ -197,7 +231,7 @@ impl PortForwarder {
         let mut ceiling = config.initial_delay.min(config.max_delay);
         let mut start = tokio::time::Instant::now();
         loop {
-            let recovering = *self.state.borrow() == ForwardState::Recovering;
+            let recovering = self.state.borrow().state == ForwardState::Recovering;
             if recovering {
                 if config.max_attempts > 0 && attempt >= config.max_attempts {
                     return Err(Error::transport("forwarding recovery attempts exhausted"));
@@ -223,11 +257,23 @@ impl PortForwarder {
                     ceiling = ceiling.saturating_mul(2).min(config.max_delay);
                     continue;
                 }
-                other => Arc::new(other?),
+                Err(error) => {
+                    if matches!(error, Error::Cleanup { .. }) {
+                        self.state.send_modify(|s| s.release = ReleaseState::Failed);
+                    }
+                    return Err(error);
+                }
+                Ok(session) => Arc::new(session),
             };
+            let owner = session.clone();
+            let (stop, closed) = tokio::sync::oneshot::channel::<()>();
+            let mut release = tokio::spawn(async move {
+                let _ = closed.await;
+                owner.terminate().await
+            });
             let ready = self
                 .wait_for_route(
-                    session.wait_ready(),
+                    session.await_ready(),
                     start,
                     config.recovery_timeout,
                     &shutdown,
@@ -244,18 +290,22 @@ impl PortForwarder {
                 Err(e) => Err(e),
             };
             let lost = session.close_reason().is_some_and(|r| r.is_recoverable());
-            if lost && !shutdown.is_shutdown() {
-                self.state.send_replace(ForwardState::Recovering);
-            } else {
-                self.state.send_replace(ForwardState::Stopped);
-            }
+            self.state.send_modify(|s| {
+                s.state = ForwardState::Recovering;
+                s.release = ReleaseState::Pending;
+            });
             // Do not queue sockets while retiring an old channel.
-            let release = session.terminate();
-            tokio::pin!(release);
+            drop(stop);
             loop {
                 tokio::select! {
                     biased;
                     cleanup = &mut release => {
+                        let cleanup = cleanup.map_err(|_| Error::transport("release task stopped"))?;
+                        self.state.send_modify(|s| s.release = match &cleanup {
+                            Ok(()) => ReleaseState::Confirmed,
+                            Err(Error::Timeout(_)) => ReleaseState::Unknown,
+                            Err(_) => ReleaseState::Failed,
+                        });
                         if let Err(cleanup) = cleanup {
                             return Err(match result {
                                 Ok(()) => cleanup,
@@ -268,7 +318,7 @@ impl PortForwarder {
                     }
                     accepted = self.listener.accept() => {
                         if let Err(error) = accepted {
-                            release.await?;
+                            release.await.map_err(|_| Error::transport("release task stopped"))??;
                             return Err(Error::Io(error));
                         }
                     }
@@ -322,7 +372,13 @@ impl PortForwarder {
                 keepalive: config.keepalive,
             },
         ));
-        self.state.send_replace(ForwardState::Accepting);
+        if shutdown.is_shutdown() {
+            return Ok(());
+        }
+        self.state.send_modify(|s| {
+            s.generation += 1;
+            s.state = ForwardState::Accepting;
+        });
         let permits = Arc::new(Semaphore::new(config.max_connections));
         info!(
             max_connections = config.max_connections,
@@ -394,7 +450,12 @@ impl PortForwarder {
 
 impl Drop for PortForwarder {
     fn drop(&mut self) {
-        self.state.send_replace(ForwardState::Stopped);
+        self.state.send_modify(|s| {
+            if s.release == ReleaseState::Pending || s.state == ForwardState::Accepting {
+                s.release = ReleaseState::Unknown;
+            }
+            s.state = ForwardState::Stopped;
+        });
     }
 }
 

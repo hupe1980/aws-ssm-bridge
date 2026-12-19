@@ -25,7 +25,13 @@ Credentials come from the standard AWS chain -- environment variables,
 # spelling working everywhere.
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 from ._internal import (
+    CommandChunk,
+    CommandStream,
+    Failure,
+    ForwardSnapshot,
     CommandResult,
     InteractiveShell,
     OutputStream,
@@ -44,6 +50,11 @@ from ._internal import (
 )
 
 __all__ = [
+    "CommandChunk",
+    "CommandStream",
+    "Failure",
+    "ForwardSnapshot",
+    "forward_port",
     "CommandResult",
     "SessionManager",
     "Session",
@@ -113,3 +124,25 @@ async def run_command(
         target, command, timeout=remaining, max_bytes=max_bytes,
         require_encryption=require_encryption, document_name=document_name,
     )
+
+
+@asynccontextmanager
+async def forward_port(manager: SessionManager, target: str, remote_port: int, *,
+                       local_addr: str = "127.0.0.1:0", require_encryption: bool = False):
+    """Own a reconnecting listener. Replace application sockets on generation change."""
+    import asyncio
+
+    route = await PortForwarder.bind(local_addr)
+    task = route.forward_reconnecting(manager, target, remote_port,
+                                      require_encryption=require_encryption)
+    try:
+        current = route.snapshot
+        while current.state not in ("accepting", "stopped"):
+            current = await route.changed(current)
+        if current.state == "stopped":
+            await task
+            raise SsmClosedError("listener stopped before readiness")
+        yield route
+    finally:
+        route.stop()
+        await asyncio.shield(task)

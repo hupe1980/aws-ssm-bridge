@@ -46,12 +46,16 @@ impl PyCommandResult {
         self.0.success()
     }
     #[getter]
-    fn cleanup_error(&self) -> Option<String> {
-        self.0.cleanup_error.as_ref().map(ToString::to_string)
+    fn cleanup_error(&self) -> Option<crate::Failure> {
+        self.0.cleanup_error.clone()
     }
     #[getter]
-    fn failure(&self) -> Option<&str> {
-        self.0.failure.as_deref()
+    fn delivered_bytes(&self) -> u64 {
+        self.0.delivered_bytes
+    }
+    #[getter]
+    fn failure(&self) -> Option<crate::Failure> {
+        self.0.failure.clone()
     }
     fn __repr__(&self) -> String {
         format!("{:?}", self.0)
@@ -116,6 +120,33 @@ impl PySessionManager {
                 .await
                 .map(PyCommandResult)
                 .map_err(to_py_err)
+        })
+    }
+
+    /// Open one command for incremental reading.
+    #[pyo3(signature=(target,command,*,timeout=30.0,require_encryption=false,document_name=None))]
+    fn stream_command<'py>(
+        &self,
+        py: Python<'py>,
+        target: String,
+        command: String,
+        timeout: f64,
+        require_encryption: bool,
+        document_name: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = crate::CommandOptions {
+            timeout: seconds(timeout, "timeout")?,
+            require_encryption,
+            document_name,
+            ..Default::default()
+        };
+        let manager = self.inner.clone();
+        future_into_py(py, async move {
+            let stream = manager
+                .stream_command_with(SessionConfig::new(target), command, options)
+                .await
+                .map_err(to_py_err)?;
+            Ok(PyCommandStream(Arc::new(tokio::sync::Mutex::new(stream))))
         })
     }
 
@@ -512,6 +543,7 @@ impl PyOutputStream {
 #[derive(Debug)]
 pub struct PyPortForwarder {
     forwarder: Option<PortForwarder>,
+    observer: tokio::sync::watch::Receiver<crate::ForwardSnapshot>,
     local_addr: std::net::SocketAddr,
     shutdown: ShutdownSignal,
 }
@@ -545,6 +577,7 @@ impl PyPortForwarder {
 
             Ok(PyPortForwarder {
                 local_addr: forwarder.local_addr(),
+                observer: forwarder.subscribe(),
                 forwarder: Some(forwarder),
                 shutdown: ShutdownSignal::new(),
             })
@@ -561,6 +594,63 @@ impl PyPortForwarder {
     #[getter]
     fn port(&self) -> u16 {
         self.local_addr.port()
+    }
+
+    /// Coherent latest address, state, generation and release disposition.
+    #[getter]
+    fn snapshot(&self) -> PyForwardSnapshot {
+        PyForwardSnapshot(*self.observer.borrow())
+    }
+
+    /// Wait for a different snapshot, or return the terminal state.
+    fn changed<'py>(
+        &self,
+        py: Python<'py>,
+        previous: PyRef<'_, PyForwardSnapshot>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let old = previous.0;
+        let mut observer = self.observer.clone();
+        future_into_py(py, async move {
+            let _ = observer
+                .wait_for(|s| *s != old || s.state == crate::ForwardState::Stopped)
+                .await;
+            let latest = *observer.borrow();
+            Ok(PyForwardSnapshot(latest))
+        })
+    }
+
+    #[pyo3(signature=(manager,target,remote_port,*,require_encryption=false))]
+    fn forward_reconnecting<'py>(
+        &mut self,
+        py: Python<'py>,
+        manager: PyRef<'_, PySessionManager>,
+        target: String,
+        remote_port: u16,
+        require_encryption: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let forwarder = self
+            .forwarder
+            .take()
+            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("forwarder already used"))?;
+        let manager = manager.inner.clone();
+        let shutdown = self.shutdown.clone();
+        let config = crate::ReconnectConfig {
+            allow_replacement: true,
+            session: SessionConfig {
+                document: Some(DocumentSpec::new(
+                    &crate::documents::PortForwardingSession::new(remote_port),
+                )),
+                require_encryption,
+                ..SessionConfig::new(target)
+            },
+            ..Default::default()
+        };
+        future_into_py(py, async move {
+            forwarder
+                .forward_reconnecting(&manager, config, shutdown)
+                .await
+                .map_err(to_py_err)
+        })
     }
 
     /// Accept and forward connections until the session ends or `stop` is called.
@@ -592,6 +682,105 @@ impl PyPortForwarder {
 
     fn __repr__(&self) -> String {
         format!("PortForwarder(address={:?})", self.local_addr.to_string())
+    }
+}
+
+/// Read one command in wire order.
+#[pyclass(name = "CommandStream", frozen)]
+#[derive(Debug)]
+pub struct PyCommandStream(Arc<tokio::sync::Mutex<crate::CommandStream>>);
+
+#[pyclass(name = "CommandChunk", frozen)]
+#[derive(Debug)]
+pub struct PyCommandChunk(crate::CommandChunk);
+
+#[pymethods]
+impl PyCommandChunk {
+    #[getter]
+    fn channel(&self) -> &'static str {
+        self.0.channel
+    }
+    #[getter]
+    fn data<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.0.data)
+    }
+}
+
+#[pymethods]
+impl PyCommandStream {
+    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.0.clone();
+        future_into_py(py, async move {
+            let mut reader = inner
+                .try_lock()
+                .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("command reader busy"))?;
+            reader
+                .next()
+                .await
+                .map(PyCommandChunk)
+                .ok_or_else(|| pyo3::exceptions::PyStopAsyncIteration::new_err(()))
+        })
+    }
+    fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.0.clone();
+        future_into_py(py, async move {
+            Ok(PyCommandResult(inner.lock().await.finish().await))
+        })
+    }
+    fn __aenter__<'py>(slf: Py<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        future_into_py(py, async move { Ok(slf) })
+    }
+    fn __aexit__<'py>(
+        &self,
+        py: Python<'py>,
+        _kind: Bound<'_, PyAny>,
+        _value: Bound<'_, PyAny>,
+        _tb: Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.0.clone();
+        future_into_py(py, async move {
+            inner.lock().await.finish().await;
+            Ok(false)
+        })
+    }
+}
+
+#[pyclass(name = "ForwardSnapshot", frozen)]
+#[derive(Debug)]
+pub struct PyForwardSnapshot(crate::ForwardSnapshot);
+#[pymethods]
+impl PyForwardSnapshot {
+    #[getter]
+    fn local_addr(&self) -> String {
+        self.0.local_addr.to_string()
+    }
+    #[getter]
+    fn generation(&self) -> u64 {
+        self.0.generation
+    }
+    #[getter]
+    fn state(&self) -> &'static str {
+        use crate::ForwardState::*;
+        match self.0.state {
+            Starting => "starting",
+            Accepting => "accepting",
+            Recovering => "recovering",
+            Stopped => "stopped",
+        }
+    }
+    #[getter]
+    fn release(&self) -> &'static str {
+        use crate::ReleaseState::*;
+        match self.0.release {
+            None => "none",
+            Pending => "pending",
+            Confirmed => "confirmed",
+            Failed => "failed",
+            Unknown => "unknown",
+        }
     }
 }
 

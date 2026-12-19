@@ -267,7 +267,7 @@ async fn zero_status_does_not_hide_missing_bytes_or_abnormal_close() {
         assert_eq!(result.exit_code, Some(0));
         assert_eq!(result.outcome, CommandOutcome::Interrupted);
         assert!(!result.success());
-        assert!(!result.failure.unwrap().contains("CANARY"));
+        assert!(!format!("{:?}", result.failure.unwrap()).contains("CANARY"));
         assert_eq!(api.calls().await.terminated.len(), 1);
     }
 }
@@ -286,7 +286,7 @@ async fn retired_command_is_released_but_denial_is_visible() {
         assert_eq!(result.success(), response == Resumable::AlreadyEnded);
         if response == Resumable::DenyRelease {
             assert!(
-                matches!(result.cleanup_error, Some(aws_ssm_bridge::Error::Aws {code: Some(code), ..}) if code == "AccessDeniedException")
+                matches!(result.cleanup_error, Some(aws_ssm_bridge::Failure {code: Some(code), ..}) if code == "AccessDeniedException")
             );
         }
     }
@@ -294,4 +294,134 @@ async fn retired_command_is_released_but_denial_is_visible() {
     let api = MockSsmApi::with_resume(gateway.url(), Resumable::AlreadyEnded).await;
     let session = manager_for(&api).start_session(config()).await.unwrap();
     assert!(session.terminate().await.is_err());
+}
+
+#[tokio::test]
+async fn service_failure_fields_are_redacted() {
+    use common::ssm_api::Resumable;
+    for (code, class) in [
+        ("AccessDeniedException", "permission"),
+        ("TargetNotConnected", "unavailable"),
+        ("ThrottlingException", "transient"),
+        ("FutureCode", "service"),
+        ("bad CANARY", "transport"),
+        ("", "transport"),
+    ] {
+        let api = MockSsmApi::with_resume("unused".into(), Resumable::StartError(code)).await;
+        let error = manager_for(&api)
+            .run_command("mock", "test")
+            .await
+            .unwrap_err();
+        assert_eq!(api.calls().await.attempts, 1);
+        let report = error.failure();
+        assert_eq!((report.operation, report.class), ("start", class));
+        assert_eq!(
+            report.code.as_deref(),
+            (class != "transport").then_some(code)
+        );
+        assert!(!format!("{error:?}").contains("CANARY"));
+    }
+}
+
+#[tokio::test]
+async fn stream_preserves_channel_order_and_single_release() {
+    let gateway = MockGateway::start(Behaviour::MixedCommand).await;
+    let api = MockSsmApi::start(gateway.url()).await;
+    let manager = manager_for(&api);
+    let mut reader = manager
+        .stream_command_with(config(), "test", Default::default())
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    for (channel, data) in [
+        ("stdout", &b"EXIT_CODE: 7\0\xc3"[..]),
+        ("stderr", b"err"),
+        ("stdout", b"\xa9"),
+    ] {
+        let frame = reader.next().await.unwrap();
+        assert_eq!((frame.channel, frame.data.as_ref()), (channel, data));
+        bytes.extend_from_slice(data);
+    }
+    assert!(reader.next().await.is_none());
+    for _ in 0..2 {
+        let result = reader.finish().await;
+        assert!(result.success(), "{result:?}");
+        assert_eq!(result.delivered_bytes, bytes.len() as u64);
+        assert!(result.output.is_empty());
+    }
+    assert_eq!(api.calls().await.terminated.len(), 1);
+    let captured = manager
+        .run_command_with(config(), "test", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(captured.output, bytes);
+}
+
+#[tokio::test]
+async fn stream_stops_on_loss_early_finish_and_idle_deadline() {
+    use common::ssm_api::Resumable;
+    for (limit, idle) in [(1, false), (1024, false), (1024, true)] {
+        let gateway = MockGateway::start(Behaviour::Command(b"abc", Some(0), true)).await;
+        let api = MockSsmApi::with_resume(gateway.url(), Resumable::DenyRelease).await;
+        let mut cfg = config();
+        cfg.output_bytes = limit;
+        let mut reader = manager_for(&api)
+            .stream_command_with(
+                cfg,
+                "test",
+                CommandOptions {
+                    timeout: Duration::from_secs(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(reader.next().await.is_some(), limit > 1);
+        if idle {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        let result = reader.finish().await;
+        assert_eq!(
+            result.outcome,
+            if idle {
+                CommandOutcome::TimedOut
+            } else {
+                CommandOutcome::Interrupted
+            }
+        );
+        assert_eq!(result.failure.unwrap().cleanup.unwrap().class, "permission");
+        assert!(!reader.finish().await.success());
+        assert_eq!(api.calls().await.terminated.len(), 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "128 MiB loopback"]
+async fn streaming_128_mib() {
+    let gateway = MockGateway::start(Behaviour::LargeCommand).await;
+    let api = MockSsmApi::start(gateway.url()).await;
+    let mut cfg = config();
+    cfg.output_bytes = 1 << 20;
+    cfg.buffer_bytes = 4 << 20;
+    let mut reader = manager_for(&api)
+        .stream_command_with(
+            cfg,
+            "test",
+            CommandOptions {
+                timeout: Duration::from_secs(120),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for index in 0..32768u32 {
+        let frame = reader.next().await.unwrap();
+        assert_eq!(frame.data.len(), 4096);
+        assert_eq!(&frame.data[..4], &index.to_le_bytes());
+        assert!(frame.data[4..].iter().all(|&b| b == 0));
+    }
+    assert!(reader.next().await.is_none());
+    let summary = reader.finish().await;
+    assert!(summary.success());
+    assert_eq!(summary.delivered_bytes, 128 << 20);
 }

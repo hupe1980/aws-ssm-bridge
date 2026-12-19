@@ -1,12 +1,23 @@
 """Type stubs for aws_ssm_bridge."""
 
 from types import TracebackType
-from typing import AsyncIterator, Mapping, Sequence
+from typing import AsyncContextManager, AsyncIterator, Mapping, Sequence
 
 __version__: str
 
+class Failure:
+    @property
+    def operation(self) -> str: ...
+    @property
+    def category(self) -> str: ...
+    @property
+    def code(self) -> str | None: ...
+    @property
+    def cleanup(self) -> Failure | None: ...
+
 class SsmError(Exception):
-    """Base class for every error this library raises."""
+    """Base class for session errors."""
+    failure: Failure
 
 class SsmAwsError(SsmError):
     """An AWS API call failed."""
@@ -123,9 +134,25 @@ class CommandResult:
     @property
     def success(self) -> bool: ...
     @property
-    def failure(self) -> str | None: ...
+    def delivered_bytes(self) -> int: ...
     @property
-    def cleanup_error(self) -> str | None: ...
+    def failure(self) -> Failure | None: ...
+    @property
+    def cleanup_error(self) -> Failure | None: ...
+
+class CommandChunk:
+    @property
+    def channel(self) -> str: ...
+    @property
+    def data(self) -> bytes: ...
+
+class CommandStream:
+    def __aiter__(self) -> CommandStream: ...
+    async def __anext__(self) -> CommandChunk: ...
+    async def __aenter__(self) -> CommandStream: ...
+    async def __aexit__(self, kind: type[BaseException] | None, value: BaseException | None,
+                        tb: TracebackType | None) -> bool: ...
+    async def finish(self) -> CommandResult: ...
 
 class SessionManager:
     """Starts SSM sessions. Build one and reuse it."""
@@ -133,6 +160,11 @@ class SessionManager:
     @staticmethod
     async def new(region: str | None = None) -> SessionManager:
         """Build a manager, optionally pinned to a region."""
+
+    async def stream_command(
+        self, target: str, command: str, *, timeout: float = 30.0,
+        require_encryption: bool = False, document_name: str | None = None,
+    ) -> CommandStream: ...
 
     async def run_command(
         self, target: str, command: str, *, timeout: float = 30.0,
@@ -168,6 +200,20 @@ class SessionManager:
     async def terminate_session(self, session_id: str) -> None:
         """Terminate a session by ID."""
 
+class ForwardSnapshot:
+    @property
+    def local_addr(self) -> str: ...
+    @property
+    def generation(self) -> int: ...
+    @property
+    def state(self) -> str: ...
+    @property
+    def release(self) -> str: ...
+
+def forward_port(manager: SessionManager, target: str, remote_port: int, *,
+                 local_addr: str = "127.0.0.1:0",
+                 require_encryption: bool = False) -> AsyncContextManager[PortForwarder]: ...
+
 class PortForwarder:
     """Forwards a local TCP port over a port-forwarding session."""
 
@@ -183,6 +229,11 @@ class PortForwarder:
     def port(self) -> int:
         """The bound port."""
 
+    @property
+    def snapshot(self) -> ForwardSnapshot: ...
+    async def changed(self, previous: ForwardSnapshot) -> ForwardSnapshot: ...
+    async def forward_reconnecting(self, manager: SessionManager, target: str, remote_port: int,
+                                   *, require_encryption: bool = False) -> None: ...
     async def forward(self, session: Session) -> None:
         """Accept and forward connections until the session ends or ``stop``."""
 

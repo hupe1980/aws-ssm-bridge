@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 pub struct ApiCalls {
     /// Session ids handed out, in order.
     pub started: Vec<String>,
+    pub attempts: usize,
     /// Session ids passed to `TerminateSession`.
     pub terminated: Vec<String>,
     /// Session ids passed to `ResumeSession`.
@@ -50,6 +51,8 @@ pub enum Resumable {
     /// Reject resume permanently.
     Denied,
     DenyReplacement,
+    LateStart,
+    StartError(&'static str),
     DenyRelease,
     AlreadyEnded,
     RefusedUrl,
@@ -147,12 +150,23 @@ async fn handle(
     let mut status = "200 OK";
     let response = if head.contains("amazonssm.startsession") {
         let mut calls = calls.lock().await;
-        if resumable == Resumable::DenyReplacement && !calls.started.is_empty() {
+        calls.attempts += 1;
+        if resumable == Resumable::StartError("") {
+            return Ok(());
+        }
+        if let Resumable::StartError(code) = resumable {
+            status = "403 Forbidden";
+            serde_json::json!({"__type":code,"message":"PEER_CANARY"})
+        } else if resumable == Resumable::DenyReplacement && !calls.started.is_empty() {
             status = "403 Forbidden";
             serde_json::json!({"__type":"AccessDeniedException","message":"PEER_CANARY"})
         } else {
             let session_id = format!("mock-session-{}", calls.started.len() + 1);
             calls.started.push(session_id.clone());
+            drop(calls);
+            if resumable == Resumable::LateStart {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
             serde_json::json!({
                 "SessionId": session_id,
                 "StreamUrl": gateway_url,
@@ -183,7 +197,7 @@ async fn handle(
                 "StreamUrl": format!("{gateway_url}/#SECRET"),
                 "TokenValue": "mock-resume-token",
             }),
-            Resumable::Denied | Resumable::DenyReplacement => {
+            Resumable::LateStart|Resumable::StartError(_)|Resumable::Denied | Resumable::DenyReplacement => {
                 status = "403 Forbidden";
                 serde_json::json!({"__type":"AccessDeniedException","message":"resume denied"})
             }

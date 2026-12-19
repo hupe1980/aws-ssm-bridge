@@ -66,6 +66,24 @@ Check `cleanup_error` separately. Local cancellation schedules best-effort
 release once the AWS session ID is known. Cancellation cannot guarantee that
 the remote command stopped. Treat command text and output as sensitive.
 
+### Stream command output in Python
+
+```python
+async with await manager.stream_command(target, "uname -a") as reader:
+    async for chunk in reader:
+        print(chunk.channel, len(chunk.data))
+    summary = await reader.finish()
+
+if not summary.success:
+    print(summary.outcome, summary.cleanup_error)
+```
+
+The reader delivers bytes in wire order. Channels are `stdout`, `stderr`
+or `combined` for unclassified output. A chunk can split a line or character.
+The summary reports `delivered_bytes` and keeps no copy of the output. Drain
+to EOF before calling `finish()`. Early exit interrupts delivery. The deadline
+also runs between reads. Check the summary even when the exit code is zero.
+
 ## `SessionManager`
 
 Build one and reuse it — the SSM client owns a connection pool and a credential
@@ -153,6 +171,26 @@ print("exit code:", session.exit_code)
 
 ## Port forwarding
 
+Use a scoped listener when fresh TCP connections are safe after a disconnect.
+
+```python
+from aws_ssm_bridge import forward_port
+
+async with forward_port(manager, target, 5432) as route:
+    previous = route.snapshot
+    print(previous.local_addr)
+    current = await route.changed(previous)
+    if current.generation != previous.generation:
+        print("Discard old connections")
+```
+
+`changed` waits for a new snapshot or stop. Only open connections when
+`state == "accepting"`. Scope exit stops the listener and awaits remote
+release. Check `route.snapshot.release` for the final disposition. A failed
+release raises. The listener never replays database requests.
+
+### Forward over a session you own
+
 ```python
 from aws_ssm_bridge import PortForwarder, SessionManager
 
@@ -229,42 +267,35 @@ Invalid arguments raise `ValueError`; unsupported operations raise
 `RuntimeError`.
 
 ```python
-from aws_ssm_bridge import SsmAwsError, SsmError
+from aws_ssm_bridge import SsmError
 
 try:
-    session = await manager.start_session("i-0123456789abcdef0")
-except SsmAwsError as e:
-    print("AWS refused:", e)      # no permission, target offline, throttled
-except SsmError as e:
-    print("session failed:", e)
+    result = await manager.run_command(target, "uptime")
+except SsmError as exc:
+    cause = exc.failure
+    print(cause.operation, cause.category, cause.code)
+    if cause.cleanup:
+        print("Release failed", cause.cleanup.code)
 ```
 
+A missing service code is `None`. Once the command opens, inspect
+`result.failure` and `result.cleanup_error`. Classification never authorizes
+automatic replay.
 
 ## Concurrency
 
-Sessions are independent, so fan out with `asyncio.gather`. Use
-`return_exceptions=True` so one unreachable instance does not cancel the rest.
+Reuse one manager. Bound the number of simultaneous sessions and check each
+result before consuming its bytes.
 
 ```python
-async def run_on(manager, target, command):
-    session = await manager.start_session(
-        target,
-        document_name="AWS-StartNonInteractiveCommand",
-        parameters={"command": [command]},
-    )
-    try:
-        await session.wait_ready()
-        return b"".join([c async for c in session.output()]).decode(errors="replace")
-    finally:
-        await session.terminate()
+slots = asyncio.Semaphore(8)
 
-manager = await SessionManager.new()
-results = await asyncio.gather(
-    *(run_on(manager, t, "uptime") for t in targets),
-    return_exceptions=True,
-)
+async def run_on(target):
+    async with slots:
+        return await manager.run_command(target, "uptime")
+
+results = await asyncio.gather(*(run_on(t) for t in targets), return_exceptions=True)
 ```
-
 
 ## Signals and the event loop
 

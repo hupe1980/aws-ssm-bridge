@@ -79,9 +79,14 @@ and 30 seconds, plus bounded cleanup. Treat command text and output as sensitive
 | Job | Entry point | Completion signal |
 |---|---|---|
 | Run one command | `SessionManager.run_command` in Python or `SessionManager::run_command` in Rust | Check success, status and cleanup before decoding bytes. |
+| Process large output | `manager.stream_command` | Read labeled byte chunks in order, then check `finish()`. |
 | Drive a shell | Rust `start_ready` or Python `async with await manager.start_session(...)` | Drain output and release the session when finished. |
-| Keep a tunnel available | Rust `PortForwarder::forward_reconnecting` | Observe route state. Reconnect TCP clients after route loss. |
+| Keep a tunnel available | Rust `PortForwarder::forward_reconnecting` or Python `async with forward_port(...)` | Replace client sockets whenever the listener generation changes. |
 | Control fleet load | Rust `SessionPool` and a shared `StartPacer` | Inspect live, pending and awaiting-release counts, then await shutdown. |
+
+For setup errors, inspect Rust `error.failure()` or Python `exc.failure`.
+Check `operation`, optional AWS `code` and any secondary `cleanup` cause.
+A transient failure does not establish whether the remote command ran.
 
 The first output reader receives buffered startup bytes. Check `lagged()`
 after draining. Rust callers can await `closed()` and inspect `close_reason()`.

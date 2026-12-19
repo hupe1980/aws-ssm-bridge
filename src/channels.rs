@@ -53,6 +53,17 @@ impl OutputStream {
         self.rx.recv().await.map(|item| item.data)
     }
 
+    pub(crate) fn discard(&mut self) {
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
+    }
+
+    pub(crate) async fn recv_frame(
+        &mut self,
+    ) -> Option<(crate::binary_protocol::PayloadType, Bytes)> {
+        self.rx.recv().await.map(|item| (item.kind, item.data))
+    }
+
     /// Whether this subscriber was evicted for falling behind.
     ///
     /// Only meaningful once the stream has ended.  `true` means bytes were lost
@@ -90,6 +101,7 @@ impl std::fmt::Debug for OutputStream {
 
 #[derive(Debug)]
 struct Queued {
+    kind: crate::binary_protocol::PayloadType,
     data: Bytes,
     _shared: Arc<Charge>,
     _reader: Charge,
@@ -152,6 +164,13 @@ impl OutputFanout {
 
     /// Deliver a chunk to every subscriber, evicting any that cannot keep up.
     pub(crate) fn send(&self, data: Bytes) -> bool {
+        self.send_frame(crate::binary_protocol::PayloadType::Output, data)
+    }
+    pub(crate) fn send_frame(
+        &self,
+        kind: crate::binary_protocol::PayloadType,
+        data: Bytes,
+    ) -> bool {
         let mut subscribers = self.lock();
         if subscribers.is_empty() {
             return true;
@@ -167,6 +186,7 @@ impl OutputFanout {
                 sub.tx.try_reserve(),
             ) {
                 slot.send(Queued {
+                    kind,
                     data: data.clone(),
                     _shared: charge.clone(),
                     _reader: reader,

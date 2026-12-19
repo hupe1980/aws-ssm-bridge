@@ -85,6 +85,27 @@ Read `session.output().recv()` in a loop and send `\r` for Enter. A shell can
 stay open indefinitely. Set an application deadline, check `lagged()` and call
 `session.terminate().await` even after a peer close to release the AWS session.
 
+### Stream command output in Rust
+
+```rust
+let mut reader = manager.stream_command(target, "uname -a").await?;
+while let Some(chunk) = reader.next().await {
+    println!("{} ({} bytes)", chunk.channel, chunk.data.len());
+}
+let summary = reader.finish().await;
+assert!(summary.success());
+```
+
+The reader preserves wire order. Chunks may split a line or UTF-8 character.
+Use `stream_command_with` to set the session and reader queue limits in
+`SessionConfig`. The capture prefix limit applies only to `run_command_with`.
+The deadline includes time between reads. Calling `finish()` before EOF
+interrupts the command. Repeated calls return the same summary.
+
+For a setup error, inspect `error.failure()`. Its `operation`, `class`, optional
+`code` and separate `cleanup` cause let you distinguish an IAM denial from a
+transport failure. Reconcile uncertain remote state before retrying.
+
 ## Port forwarding
 
 ```rust
@@ -192,7 +213,10 @@ Set `ReconnectConfig::allow_replacement` only when starting a fresh process is
 safe. Expiry can then start a new generation. A denied resume remains terminal.
 Use `PortForwarder::forward_reconnecting` for a stable listener with replacement
 enabled. Existing sockets close on route loss. Clients must reconnect after
-`subscribe()` reports the new route ready.
+`subscribe()` reports an accepting snapshot. A listener starts at generation
+zero. Each accepting route advances it once. Compare generations even if both
+snapshots say accepting. A slow observer may miss the recovering state.
+Check `release` after stop and await the forwarding task for the error details.
 
 Use `subscribe_status()` for an initial snapshot and later changes. A generation
 advances after readiness. A new WebSocket alone is insufficient. While the
@@ -245,6 +269,9 @@ tracing_subscriber::fmt()
 **stderr** — stdout belongs to the remote terminal, and interleaved log lines
 corrupt the display.
 
+
+The `ssm_command_first_byte_seconds` histogram measures time from capture
+invocation to the first data chunk. Silent commands contribute no sample.
 
 ## Reading diagnostic counters
 

@@ -41,7 +41,8 @@ use exceptions::*;
 /// Map a Rust error onto the most specific Python exception.
 pub(crate) fn to_py_err(error: crate::Error) -> PyErr {
     use crate::Error;
-    match error {
+    let report = error.failure();
+    let exc = match error {
         error @ Error::Aws { .. } => SsmAwsError::new_err(error.to_string()),
         Error::Protocol(message) => SsmProtocolError::new_err(message),
         Error::Transport(message) => SsmTransportError::new_err(message),
@@ -53,7 +54,13 @@ pub(crate) fn to_py_err(error: crate::Error) -> PyErr {
         Error::Config(message) => PyValueError::new_err(message),
         Error::Unsupported(message) => PyRuntimeError::new_err(message),
         other => SsmError::new_err(other.to_string()),
-    }
+    };
+    Python::attach(|py| {
+        exc.value(py)
+            .setattr("failure", report)
+            .err()
+            .unwrap_or(exc)
+    })
 }
 
 /// Route the crate's `tracing` output to stderr.
@@ -93,6 +100,10 @@ fn configure_logging(level: &str) -> PyResult<()> {
 
 #[pymodule]
 fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<crate::Failure>()?;
+    m.add_class::<session::PyCommandStream>()?;
+    m.add_class::<session::PyCommandChunk>()?;
+    m.add_class::<session::PyForwardSnapshot>()?;
     m.add_class::<session::PyCommandResult>()?;
     m.add_class::<PySessionManager>()?;
     m.add_class::<PySession>()?;
@@ -102,6 +113,13 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(configure_logging, m)?)?;
 
+    // Convenience helpers can raise before there is a Rust operation.
+    m.py()
+        .get_type::<SsmTimeoutError>()
+        .setattr("failure", crate::Failure::new("setup", "timeout"))?;
+    m.py()
+        .get_type::<SsmClosedError>()
+        .setattr("failure", crate::Failure::new("channel", "closed"))?;
     m.add("SsmError", m.py().get_type::<SsmError>())?;
     m.add("SsmAwsError", m.py().get_type::<SsmAwsError>())?;
     m.add("SsmProtocolError", m.py().get_type::<SsmProtocolError>())?;
@@ -112,4 +130,27 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
+}
+
+#[pymethods]
+impl crate::Failure {
+    #[getter]
+    fn operation(&self) -> &'static str {
+        self.operation
+    }
+    #[getter]
+    fn category(&self) -> &'static str {
+        self.class
+    }
+    #[getter]
+    fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+    #[getter]
+    fn cleanup(&self) -> Option<Self> {
+        self.cleanup.as_deref().cloned()
+    }
+    fn __repr__(&self) -> String {
+        format!("{self:?}")
+    }
 }

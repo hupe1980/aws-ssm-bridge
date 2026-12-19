@@ -63,3 +63,14 @@ settings or fewer than five matched pairs as inconclusive.
 `just perf --check-controls` exercises the comparison logic with unchanged,
 20% slower and noisy synthetic latency data. It evaluates classification only.
 The regular test suite runs a short correctness workload without timing gates.
+
+## Command capture
+
+Run `cargo test --release --locked --test performance command_capture -- --ignored --nocapture`.
+Each process checks 1,000 loopback captures of 4 KiB, explicit status and one
+release per session. The two values after `COMMAND` are p95 first byte in
+nanoseconds and total payload bytes per second including setup and cleanup.
+Use identical fixtures and the `ssm_command_first_byte_seconds` histogram in
+both builds. Alternate build order over five pairs on an idle host. Reject
+runs with a missing sample or incorrect bytes. Treat variation above 10% as
+inconclusive.

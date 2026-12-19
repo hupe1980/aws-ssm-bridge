@@ -4,7 +4,19 @@ description = "Measure local goodput, probe latency, memory and reader isolation
 weight = 6
 +++
 
-## Measure one workload
+## Command latency
+
+Measure setup, first output and cleanup against the local gateway.
+
+```sh
+cargo test --release --locked --test performance command_capture -- --ignored --nocapture
+```
+
+The `COMMAND` line reports p95 time to first data in nanoseconds and payload
+bytes per second over 1,000 complete 4 KiB captures. To test bounded streaming
+separately, run `cargo test --test command streaming_128_mib -- --ignored`.
+
+## Forwarding under load
 
 Fetch locked dependencies once. Run the same release workload before and
 after a change, on the same host with the same toolchain and power settings.

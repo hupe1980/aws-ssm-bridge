@@ -19,6 +19,13 @@ Treat the stream URL, token, command and remote output as sensitive.
 The client sends the session token in the open message and uses zeroizing
 buffers for token storage. Avoid recording WebSocket payloads or AWS SDK traces.
 
+The bridge disables SDK retries for
+[StartSession](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_StartSession.html).
+If a response is lost, the command may already be running. Reconcile remote
+state before issuing another command. Cancellation keeps a pending request
+alive until its deadline so a late session ID can be released. A response
+that never arrives leaves the remote outcome unknown.
+
 Managed connections sign the upgrade with SigV4 over `ssmmessages`.
 Presigned URLs and broker attachments skip ambient signing. See
 [upgrade signing](@/docs/protocol.md#signing-the-upgrade).

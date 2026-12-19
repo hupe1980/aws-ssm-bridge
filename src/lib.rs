@@ -125,14 +125,16 @@ pub mod python;
 
 pub use builder::SessionBuilder;
 pub use channels::OutputStream;
-pub use command::{CommandOptions, CommandOutcome, CommandResult};
+pub use command::{CommandChunk, CommandOptions, CommandOutcome, CommandResult, CommandStream};
 pub use connection::EndpointPolicy;
 pub use documents::{SessionType, SsmDocument};
-pub use errors::{Error, Result};
+pub use errors::{Error, Failure, Result};
 pub use metrics::MetricsRecorder;
 pub use mux::{SmuxConfig, SmuxSession, SmuxStream};
 pub use pool::{PoolConfig, PoolStats, SessionPool, StartPacer};
-pub use port_forward::{ForwardState, PortForwardConfig, PortForwarder};
+pub use port_forward::{
+    ForwardSnapshot, ForwardState, PortForwardConfig, PortForwarder, ReleaseState,
+};
 pub use reconnect::{ReconnectConfig, ReconnectEvent, ReconnectingSession, RecoveryStatus};
 pub use session::{CloseReason, DocumentSpec, Session, SessionConfig, SessionManager};
 pub use shutdown::{install_signal_handlers, ShutdownSignal};
