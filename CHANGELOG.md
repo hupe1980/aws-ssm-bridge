@@ -10,6 +10,8 @@ While the version stays below `1.0.0`, a minor bump may contain breaking changes
 
 ### Breaking changes
 
+- Rust session, pool and recovery configs have new fields. Use constructors or struct update syntax with defaults. Match `PoolStats` with `..`. A shared pacer removes the unwind-safety guarantees of `PoolConfig`.
+- Handle `NegotiatedSessionType::NonInteractiveCommands` in exhaustive matches. The numeric value of `Port` changed. Use the named variant.
 - Python `run_command` returns a `CommandResult`. Check `success` before decoding `output`.
 - Recovery defaults to resuming the original session. Set `allow_replacement` only if a fresh process is safe.
 - Pool shutdown reports cleanup errors. Use `pool.shutdown().await?` and handle failed releases.
