@@ -1,0 +1,75 @@
+name: Command capture qualification
+on:
+  push:
+    branches: [validation/0.7.0-command]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Build both versions with identical fixtures and first-byte timing
+        run: |
+          set -eu
+          export CARGO_TARGET_DIR="$PWD/target"
+          git worktree add --detach "$RUNNER_TEMP/base" 23ac37dd2eb3692bb9333642da049720fcaddc61
+          cmp Cargo.lock "$RUNNER_TEMP/base/Cargo.lock"
+          cp tests/performance.rs "$RUNNER_TEMP/base/tests/"
+          cp tests/common/*.rs "$RUNNER_TEMP/base/tests/common/"
+          cp src/metrics.rs "$RUNNER_TEMP/base/src/"
+          sed -i '/let deadline = tokio/i\        let invoked = std::time::Instant::now();
+          /let n = chunk.len().min/i\            if output.is_empty() {crate::metrics::histogram(crate::metrics::names::COMMAND_FIRST_BYTE_SECONDS,invoked.elapsed().as_secs_f64());}' "$RUNNER_TEMP/base/src/command.rs"
+          git -C "$RUNNER_TEMP/base" diff -- src/command.rs
+          for name in before after; do
+            dir=$PWD
+            if [ "$name" = before ]; then dir="$RUNNER_TEMP/base"; fi
+            (cd "$dir"; touch src/lib.rs tests/performance.rs; cargo test --release --test performance --locked --no-run --message-format=json >"$RUNNER_TEMP/build.json")
+            cp "$(jq -r 'select(.target.name=="performance" and .executable!=null) | .executable' "$RUNNER_TEMP/build.json")" "$RUNNER_TEMP/$name"
+          done
+          sha256sum "$RUNNER_TEMP"/{before,after}
+          if cmp -s "$RUNNER_TEMP"/{before,after}; then exit 1; fi
+      - name: Five alternating pairs on the same core
+        shell: python
+        run: |
+          import os, statistics, subprocess, time, re
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          os.sched_setaffinity(0, {max(os.sched_getaffinity(0))})
+          def trial(name):
+              output = subprocess.check_output([root/name, "--exact", "command_capture", "--ignored", "--nocapture"], text=True)
+              match = re.search(r"^COMMAND (\d+) (\S+)", output, re.M)
+              return int(match[1]), float(match[2])
+          for name in ["before", "after"]:
+              trial(name)
+              time.sleep(10)
+          pairs = []
+          for i in range(5):
+              row = {}
+              for name in (["before","after"] if i%2 == 0 else ["after","before"]):
+                  start = time.monotonic()
+                  batches = []
+                  for j in range(5):
+                      batches.append(trial(name))
+                      time.sleep(max(0, start+12*(j+1)-time.monotonic()))
+                  row[name] = [statistics.median(c) for c in zip(*batches)]
+                  print(i, name, batches, row[name], flush=True)
+              pairs.append(row)
+          passed = True
+          for j,metric in enumerate(["first_byte_p95_ns", "goodput_Bps"]):
+              a,b = [[pair[key][j] for pair in pairs] for key in ["before","after"]]
+              cv = [statistics.stdev(c)/statistics.mean(c) for c in [a,b]]
+              changes = [y/x-1 for x,y in zip(a,b)]
+              delta = statistics.median(changes)
+              print(metric, "variation", cv, "paired changes", changes, "median", delta)
+              passed &= max(cv)<=0.10 and (delta<=0.10 if j==0 else delta>=-0.10)
+          if not passed:
+              raise SystemExit("Capture qualification failed or inconclusive")
