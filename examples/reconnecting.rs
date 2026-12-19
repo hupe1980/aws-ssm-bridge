@@ -4,9 +4,8 @@
 //! cargo run --example reconnecting -- i-0123456789abcdef0
 //! ```
 //!
-//! Kill the instance's network (or suspend the laptop) to watch it recover.
-//! Note that a reconnect starts a *new* shell: working directory, environment
-//! and running jobs are not preserved.
+//! A network interruption triggers a same-session resume. Expiry stops this
+//! client. Set allow_replacement only if starting a fresh process is safe.
 
 use std::time::Duration;
 
@@ -29,7 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let session = ReconnectingSession::connect(
         &target,
         ReconnectConfig {
-            max_attempts: 0, // keep trying indefinitely
+            max_attempts: 0, // use only the overall recovery timeout
             initial_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(30),
             ..Default::default()
@@ -37,43 +36,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    // This stream spans reconnects; the sessions underneath it do not.
     let mut output = session.output();
-    tokio::spawn(async move {
-        while let Some(chunk) = output.next().await {
-            print!("{}", String::from_utf8_lossy(&chunk));
-        }
-    });
-
     let mut events = session.events();
-    tokio::spawn(async move {
-        while let Ok(event) = events.recv().await {
-            match event {
-                ReconnectEvent::Disconnected { reason } => eprintln!("!! disconnected: {reason}"),
-                ReconnectEvent::Reconnecting { attempt, delay } => {
-                    eprintln!("   attempt {attempt} in {delay:?}");
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let deadline = tokio::time::sleep(Duration::from_secs(120));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            _ = tokio::signal::ctrl_c() => break,
+            chunk = output.next() => match chunk {
+                Some(bytes) => print!("{}", String::from_utf8_lossy(&bytes)),
+                None => break,
+            },
+            event = events.recv() => match event {
+                Ok(ReconnectEvent::Disconnected { .. }) => eprintln!("connection interrupted"),
+                Ok(ReconnectEvent::Reconnecting { attempt, delay }) => eprintln!("attempt {attempt} in {delay:?}"),
+                Ok(ReconnectEvent::Resumed { .. }) => eprintln!("resumed, waiting for output"),
+                Ok(ReconnectEvent::Reconnected { .. }) => eprintln!("new process"),
+                Ok(ReconnectEvent::GaveUp { .. }) => break,
+                Ok(_) => {}
+                Err(_) => eprintln!("now at generation {}", session.generation()),
+            },
+            _ = tick.tick() => {
+                if session.is_ready().await {
+                    if let Err(e) = session.send(&b"date\r"[..]).await {
+                        eprintln!("send failed: {e}");
+                        break;
+                    }
                 }
-                ReconnectEvent::Reconnected {
-                    session_id,
-                    attempts,
-                } => eprintln!("++ reconnected as {session_id} after {attempts} attempts"),
-                ReconnectEvent::GaveUp { reason, .. } => eprintln!("xx gave up: {reason}"),
-                // ReconnectEvent is #[non_exhaustive]; new variants are
-                // informational and should not break this handler.
-                other => eprintln!("   {other:?}"),
             }
         }
-    });
-
-    // Print the date every five seconds so a reconnect is visible in the output.
-    for _ in 0..24 {
-        if let Err(e) = session.send(&b"date\r"[..]).await {
-            eprintln!("send failed: {e}");
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 
     session.terminate().await?;
+    if output.lagged() || session.status().delivery_gap {
+        return Err("output interrupted".into());
+    }
+    if let Some(ReconnectEvent::GaveUp { reason, .. }) = session.status().last_event {
+        return Err(reason.into());
+    }
     Ok(())
 }

@@ -56,6 +56,14 @@ pub fn register(recorder: Box<dyn MetricsRecorder>) -> Result<(), Box<dyn Metric
 /// Names follow Prometheus conventions: `_total` for counters, a base unit
 /// suffix for histograms.
 pub mod names {
+    /// Sessions closed after exhausting retransmission attempts.
+    pub const DELIVERY_FAILURES: &str = "ssm_delivery_failures_total";
+    /// Multiplexers closed after losing frame synchronization.
+    pub const SMUX_DESYNCS: &str = "ssm_smux_desyncs_total";
+    /// Output subscribers evicted after exhausting their allowance.
+    pub const SUBSCRIBERS_EVICTED: &str = "ssm_subscribers_evicted_total";
+    /// Forwarded streams evicted because a consumer stopped reading.
+    pub const STREAMS_EVICTED: &str = "ssm_streams_evicted_total";
     /// Sessions successfully started (counter).
     pub const SESSIONS_STARTED: &str = "ssm_sessions_started_total";
     /// Sessions that ended, for any reason (counter).
@@ -105,6 +113,10 @@ mod tests {
     #[test]
     fn metric_names_follow_prometheus_conventions() {
         for name in [
+            names::STREAMS_EVICTED,
+            names::SUBSCRIBERS_EVICTED,
+            names::SMUX_DESYNCS,
+            names::DELIVERY_FAILURES,
             names::SESSIONS_STARTED,
             names::SESSIONS_ENDED,
             names::MESSAGES_SENT,

@@ -27,6 +27,15 @@ pub enum Error {
         code: Option<String>,
     },
 
+    /// Both the original operation and its best-effort remote cleanup failed.
+    #[error("{primary}; remote session release also failed: {cleanup}")]
+    Cleanup {
+        /// Original failure.
+        primary: Box<Error>,
+        /// Failure while releasing the known session.
+        cleanup: Box<Error>,
+    },
+
     /// The SSM binary protocol was violated by the remote peer.
     #[error("protocol error: {0}")]
     Protocol(String),
@@ -141,13 +150,26 @@ where
     fn from(err: aws_smithy_runtime_api::client::result::SdkError<E, R>) -> Self {
         use aws_smithy_types::error::metadata::ProvideErrorMetadata;
         let code = err.code().map(str::to_owned);
-        // Prefer the service's own message; fall back to the Debug form, which
-        // carries dispatch/timeout detail that has no `message` field.
-        let message = err
-            .message()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{err:?}"));
+        // Service text and SDK debug output may contain wire data or credentials.
+        let message = match code.as_deref() {
+            Some("AccessDenied" | "AccessDeniedException") => {
+                "check IAM grants for the operation and resource"
+            }
+            Some("TargetNotConnected") => "check target region, agent status and connectivity",
+            Some(c) if is_transient_aws_code(c) => "transient service failure; retry with backoff",
+            _ => "check the region, AWS identity and service connectivity",
+        }
+        .to_owned();
         Error::Aws { message, code }
+    }
+}
+
+impl Error {
+    pub(crate) fn operation(mut self, operation: &str) -> Self {
+        if let Self::Aws { message, .. } = &mut self {
+            *message = format!("{operation} failed. {message}");
+        }
+        self
     }
 }
 

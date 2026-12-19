@@ -2,9 +2,8 @@
 #
 # Exercise this crate against a real SSM agent.
 #
-# Nothing else in this repository talks to AWS: the test suite runs against a
-# mock gateway that is this crate's own reading of an undocumented protocol, so
-# a misreading passes every test. This is the only check that would notice.
+# Normal tests use a mock gateway. For controlled disconnects use the
+# separate ignored live_resume_three_times test on a disposable POSIX node.
 #
 #   SSM_TARGET=i-0123456789abcdef0 scripts/live-smoke.sh
 #

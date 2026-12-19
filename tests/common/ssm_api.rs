@@ -47,6 +47,11 @@ pub enum Resumable {
     /// Answer with no token, which is how the service says a session has timed
     /// out rather than merely disconnected.
     TimedOut,
+    /// Reject resume permanently.
+    Denied,
+    DenyReplacement,
+    DenyRelease,
+    RefusedUrl,
 }
 
 impl MockSsmApi {
@@ -138,32 +143,61 @@ async fn handle(
     }
     let body = String::from_utf8_lossy(&raw[head_end..]).into_owned();
 
+    let mut status = "200 OK";
     let response = if head.contains("amazonssm.startsession") {
         let mut calls = calls.lock().await;
-        let session_id = format!("mock-session-{}", calls.started.len() + 1);
-        calls.started.push(session_id.clone());
-        serde_json::json!({
-            "SessionId": session_id,
-            "StreamUrl": gateway_url,
-            "TokenValue": "mock-token",
-        })
+        if resumable == Resumable::DenyReplacement && !calls.started.is_empty() {
+            status = "403 Forbidden";
+            serde_json::json!({"__type":"AccessDeniedException","message":"PEER_CANARY"})
+        } else {
+            let session_id = format!("mock-session-{}", calls.started.len() + 1);
+            calls.started.push(session_id.clone());
+            serde_json::json!({
+                "SessionId": session_id,
+                "StreamUrl": gateway_url,
+                "TokenValue": "mock-token",
+            })
+        }
+    } else if head.contains("trentservice.generatedatakey") {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let request: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if request["EncryptionContext"]["aws:ssm:TargetId"] != "mock" {
+            status = "403 Forbidden";
+            serde_json::json!({"__type":"AccessDeniedException","message":"PEER_CANARY"})
+        } else {
+            serde_json::json!({"Plaintext":STANDARD.encode((0..64u8).collect::<Vec<_>>()), "CiphertextBlob":"YmxvYg=="})
+        }
     } else if head.contains("amazonssm.resumesession") {
         let session_id = session_id_from(&body);
         calls.lock().await.resumed.push(session_id.clone());
         match resumable {
             // A fresh token for the *same* session: the remote process lives on.
-            Resumable::Yes => serde_json::json!({
+            Resumable::Yes | Resumable::DenyRelease => serde_json::json!({
                 "SessionId": session_id,
                 "StreamUrl": gateway_url,
                 "TokenValue": "mock-resume-token",
             }),
+            Resumable::RefusedUrl => serde_json::json!({
+                "SessionId": session_id,
+                "StreamUrl": format!("{gateway_url}/#SECRET"),
+                "TokenValue": "mock-resume-token",
+            }),
+            Resumable::Denied | Resumable::DenyReplacement => {
+                status = "403 Forbidden";
+                serde_json::json!({"__type":"AccessDeniedException","message":"resume denied"})
+            }
             // No token is how the service reports a session that timed out.
             Resumable::TimedOut => serde_json::json!({ "SessionId": session_id }),
         }
     } else if head.contains("amazonssm.terminatesession") {
         let session_id = session_id_from(&body);
         calls.lock().await.terminated.push(session_id.clone());
-        serde_json::json!({ "SessionId": session_id })
+        if resumable == Resumable::DenyRelease {
+            status = "403 Forbidden";
+            serde_json::json!({"__type":"AccessDeniedException","message":"PEER_CANARY"})
+        } else {
+            serde_json::json!({ "SessionId": session_id })
+        }
     } else {
         serde_json::json!({})
     }
@@ -172,7 +206,7 @@ async fn handle(
     stream
         .write_all(
             format!(
-                "HTTP/1.1 200 OK\r\n\
+                "HTTP/1.1 {status}\r\n\
                  Content-Type: application/x-amz-json-1.1\r\n\
                  Content-Length: {}\r\n\
                  Connection: close\r\n\r\n{}",

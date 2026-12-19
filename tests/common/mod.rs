@@ -23,6 +23,10 @@ use tokio_tungstenite::tungstenite::Message;
 /// How the mock gateway should behave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Behaviour {
+    /// Emit immediate output and optional status before closing. A held socket simulates a timeout.
+    CommandGap,
+    CommandErrorClose,
+    Command(&'static [u8], Option<i32>, bool),
     /// Complete the handshake, then echo every input payload back as output.
     Echo,
     /// Complete the handshake, echo, then close the WebSocket without a close
@@ -63,6 +67,11 @@ pub enum Behaviour {
     /// Negotiate a `Port` session and speak smux: echo every `PSH` frame back on
     /// the stream it arrived on, and answer `FIN` with `FIN`.
     SmuxEcho,
+    SmuxBadFrame,
+    /// Drop the channel as soon as the first stream writes data.
+    SmuxDrop,
+    /// Accept the open message without ever completing setup.
+    WaitForDisconnect,
     /// Negotiate a `Port` session, then flood the **first** stream the client
     /// opens with more frames than its inbound queue holds, while still echoing
     /// on every other stream. Drives the slow-consumer eviction path.
@@ -70,6 +79,7 @@ pub enum Behaviour {
     /// Complete the handshake, then send an encryption challenge with a
     /// base64-encoded `Challenge`, exactly as the Go agent encodes a `[]byte`.
     Base64Challenge,
+    Protected,
 }
 
 /// What the gateway observed, for assertions after the fact.
@@ -373,6 +383,10 @@ async fn serve<S>(
         _ => return,
     }
 
+    if behaviour == Behaviour::WaitForDisconnect {
+        while let Some(Ok(_)) = source.next().await {}
+        return;
+    }
     if behaviour == Behaviour::ResumeEcho {
         // No handshake on a resume, and the sequence counter is *not* reset —
         // both are what the agent does, and both are what the client has to
@@ -389,22 +403,35 @@ async fn serve<S>(
         }
     } else if behaviour != Behaviour::LegacyNoHandshake {
         let session_type = match behaviour {
-            Behaviour::SmuxEcho | Behaviour::SmuxFlood => "Port",
+            Behaviour::SmuxEcho
+            | Behaviour::SmuxDrop
+            | Behaviour::SmuxFlood
+            | Behaviour::SmuxBadFrame => "Port",
+            Behaviour::Command(..) | Behaviour::CommandGap | Behaviour::CommandErrorClose => {
+                "NonInteractiveCommands"
+            }
             _ => "Standard_Stream",
         };
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "AgentVersion": "3.3.1345.0",
             "RequestedClientActions": [{
                 "ActionType": "SessionType",
                 "ActionParameters": { "SessionType": session_type }
             }]
-        })
-        .to_string();
+        });
+        if behaviour == Behaviour::Protected {
+            request["RequestedClientActions"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "ActionType":"KMSEncryption","ActionParameters":{"KMSKeyId":"alias/mock"}
+                }));
+        }
         if !send(
             &mut sink,
             next_sequence!(),
             PayloadType::HandshakeRequest,
-            Bytes::from(request),
+            Bytes::from(request.to_string()),
         )
         .await
         {
@@ -458,7 +485,47 @@ async fn serve<S>(
                     .push(message.payload_type);
 
                 match message.payload_type {
-                    PayloadType::HandshakeResponse => {
+                    #[cfg(feature = "kms")]
+                    PayloadType::HandshakeResponse if behaviour == Behaviour::Protected => {
+                        use base64::{engine::general_purpose::STANDARD, Engine};
+                        acknowledge(&mut sink, &message).await;
+                        let challenge =
+                            serde_json::json!({"Challenge":STANDARD.encode(protect(b"proof"))});
+                        send(
+                            &mut sink,
+                            next_sequence!(),
+                            PayloadType::EncChallengeRequest,
+                            Bytes::from(challenge.to_string()),
+                        )
+                        .await;
+                    }
+                    #[cfg(feature = "kms")]
+                    PayloadType::Output if behaviour == Behaviour::Protected => {
+                        let data = unprotect(&message.payload);
+                        acknowledge(&mut sink, &message).await;
+                        send(
+                            &mut sink,
+                            next_sequence!(),
+                            PayloadType::Output,
+                            protect(&data),
+                        )
+                        .await;
+                    }
+                    PayloadType::HandshakeResponse | PayloadType::EncChallengeResponse => {
+                        #[cfg(feature = "kms")]
+                        if behaviour == Behaviour::Protected {
+                            use base64::{engine::general_purpose::STANDARD, Engine};
+                            let response: serde_json::Value =
+                                serde_json::from_slice(&message.payload).unwrap();
+                            assert_eq!(
+                                unprotect(
+                                    &STANDARD
+                                        .decode(response["Challenge"].as_str().unwrap())
+                                        .unwrap()
+                                ),
+                                b"proof"
+                            );
+                        }
                         observed.lock().await.handshake_response =
                             Some(String::from_utf8_lossy(&message.payload).into_owned());
                         acknowledge(&mut sink, &message).await;
@@ -479,7 +546,84 @@ async fn serve<S>(
                             return;
                         }
 
+                        if matches!(
+                            behaviour,
+                            Behaviour::CommandGap | Behaviour::CommandErrorClose
+                        ) {
+                            use tokio_tungstenite::tungstenite::protocol::{
+                                frame::coding::CloseCode, CloseFrame,
+                            };
+                            send(
+                                &mut sink,
+                                next_sequence!(),
+                                PayloadType::Output,
+                                Bytes::from_static(b"prefix"),
+                            )
+                            .await;
+                            send(
+                                &mut sink,
+                                next_sequence!(),
+                                PayloadType::ExitCode,
+                                Bytes::from_static(b"0"),
+                            )
+                            .await;
+                            let frame = if behaviour == Behaviour::CommandGap {
+                                send(
+                                    &mut sink,
+                                    next_sequence!() + 1,
+                                    PayloadType::Output,
+                                    Bytes::from_static(b"late"),
+                                )
+                                .await;
+                                None
+                            } else {
+                                Some(CloseFrame {
+                                    code: CloseCode::Error,
+                                    reason: "PEER_CANARY".into(),
+                                })
+                            };
+                            let _ = sink.send(Message::Close(frame)).await;
+                            return;
+                        }
+                        if let Behaviour::Command(bytes, status, hold) = behaviour {
+                            if !bytes.is_empty() {
+                                send(
+                                    &mut sink,
+                                    next_sequence!(),
+                                    PayloadType::Output,
+                                    Bytes::from_static(bytes),
+                                )
+                                .await;
+                            }
+                            if let Some(code) = status {
+                                send(
+                                    &mut sink,
+                                    next_sequence!(),
+                                    PayloadType::ExitCode,
+                                    Bytes::from(format!("EXIT_CODE: {code}")),
+                                )
+                                .await;
+                            }
+                            if hold {
+                                while let Some(Ok(message)) = source.next().await {
+                                    if message.is_close() {
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = sink.send(Message::Close(None)).await;
+                            return;
+                        }
                         match behaviour {
+                            Behaviour::SmuxBadFrame => {
+                                send(
+                                    &mut sink,
+                                    next_sequence!(),
+                                    PayloadType::Output,
+                                    Bytes::from_static(&[0xff; 8]),
+                                )
+                                .await;
+                            }
                             Behaviour::GoSilent => {
                                 // Hold the socket open but stop servicing it.
                                 // tungstenite answers pings automatically while
@@ -531,13 +675,16 @@ async fn serve<S>(
                                 }
                             }
                             Behaviour::OutOfOrder => {
-                                // Deliver 2, 1, 0 so the client must buffer and
+                                // Deliver 2, retry 2, 1, 0 so the client must buffer and
                                 // reassemble before anything reaches the caller.
                                 let base =
                                     sequence.fetch_add(3, std::sync::atomic::Ordering::AcqRel);
-                                for (offset, text) in
-                                    [(2i64, "third "), (1, "second "), (0, "first ")]
-                                {
+                                for (offset, text) in [
+                                    (2i64, "third "),
+                                    (2, "third "),
+                                    (1, "second "),
+                                    (0, "first "),
+                                ] {
                                     send(
                                         &mut sink,
                                         base + offset,
@@ -558,7 +705,11 @@ async fn serve<S>(
                             .push(String::from_utf8_lossy(&message.payload).into_owned());
                         acknowledge(&mut sink, &message).await;
                     }
-                    _ if matches!(behaviour, Behaviour::SmuxEcho | Behaviour::SmuxFlood) => {
+                    _ if matches!(
+                        behaviour,
+                        Behaviour::SmuxEcho | Behaviour::SmuxDrop | Behaviour::SmuxFlood
+                    ) =>
+                    {
                         acknowledge(&mut sink, &message).await;
                         smux_buf.extend_from_slice(&message.payload);
 
@@ -582,6 +733,7 @@ async fn serve<S>(
                                         .collect()
                                 }
                                 smux::SYN => Vec::new(),
+                                smux::PSH if behaviour == Behaviour::SmuxDrop => return,
                                 smux::PSH => vec![smux::encode(smux::PSH, stream_id, &payload)],
                                 smux::FIN => vec![smux::encode(smux::FIN, stream_id, &[])],
                                 _ => Vec::new(),
@@ -655,4 +807,27 @@ where
         Bytes::from(content),
     );
     let _ = sink.send(Message::Binary(ack.serialize())).await;
+}
+
+// Synthetic directional keys returned by the fake KMS endpoint.
+#[cfg(feature = "kms")]
+fn protect(data: &[u8]) -> Bytes {
+    use aes_gcm::{
+        aead::{Aead, OsRng},
+        AeadCore, Aes256Gcm, KeyInit,
+    };
+    let cipher = Aes256Gcm::new_from_slice(&(0..32u8).collect::<Vec<_>>()).unwrap();
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let mut wire = nonce.to_vec();
+    wire.extend(cipher.encrypt(&nonce, data).unwrap());
+    wire.into()
+}
+
+#[cfg(feature = "kms")]
+fn unprotect(wire: &[u8]) -> Vec<u8> {
+    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+    let cipher = Aes256Gcm::new_from_slice(&(32..64u8).collect::<Vec<_>>()).unwrap();
+    cipher
+        .decrypt(Nonce::from_slice(&wire[..12]), &wire[12..])
+        .unwrap()
 }

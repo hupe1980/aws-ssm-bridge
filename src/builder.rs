@@ -127,6 +127,12 @@ impl SessionBuilder {
         self
     }
 
+    /// Require a successful KMS challenge before application traffic.
+    pub fn require_encryption(mut self, required: bool) -> Self {
+        self.config.require_encryption = required;
+        self
+    }
+
     /// The configuration, without starting anything.
     pub fn config(&self) -> &SessionConfig {
         &self.config

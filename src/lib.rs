@@ -5,21 +5,20 @@
 //! application, with no subprocess and no plugin to install.
 //!
 //! ```no_run
-//! use aws_ssm_bridge::SessionBuilder;
-//! use futures_util::StreamExt;
+//! use aws_ssm_bridge::SessionManager;
 //!
-//! # async fn example() -> aws_ssm_bridge::Result<()> {
-//! let session = SessionBuilder::new("i-0123456789abcdef0").start().await?;
-//! session.wait_ready().await?;
-//!
-//! let mut output = session.output();
-//! session.send(&b"uname -a\r"[..]).await?;
-//!
-//! while let Some(chunk) = output.next().await {
-//!     print!("{}", String::from_utf8_lossy(&chunk));
+//! #[tokio::main]
+//! async fn main() -> aws_ssm_bridge::Result<std::process::ExitCode> {
+//!     let manager = SessionManager::new().await?;
+//!     let result = manager.run_command("i-0123456789abcdef0", "uname -a").await?;
+//!     if result.success() {
+//!         print!("{}", String::from_utf8_lossy(&result.output));
+//!         Ok(std::process::ExitCode::SUCCESS)
+//!     } else {
+//!         eprintln!("command incomplete or unsuccessful: {result:?}");
+//!         Ok(std::process::ExitCode::FAILURE)
+//!     }
 //! }
-//! session.terminate().await?;
-//! # Ok(()) }
 //! ```
 //!
 //! # What you get
@@ -92,6 +91,7 @@
 pub mod ack;
 pub mod binary_protocol;
 pub mod builder;
+pub mod command;
 pub mod crypto;
 pub mod documents;
 pub mod errors;
@@ -109,6 +109,8 @@ pub mod interactive;
 #[cfg(feature = "interactive")]
 pub mod terminal;
 
+mod budget;
+pub use budget::BufferStats;
 mod channels;
 mod connection;
 mod signing;
@@ -123,14 +125,15 @@ pub mod python;
 
 pub use builder::SessionBuilder;
 pub use channels::OutputStream;
+pub use command::{CommandOptions, CommandOutcome, CommandResult};
 pub use connection::EndpointPolicy;
 pub use documents::{SessionType, SsmDocument};
 pub use errors::{Error, Result};
 pub use metrics::MetricsRecorder;
 pub use mux::{SmuxConfig, SmuxSession, SmuxStream};
-pub use pool::{PoolConfig, PoolStats, SessionPool};
-pub use port_forward::{PortForwardConfig, PortForwarder};
-pub use reconnect::{ReconnectConfig, ReconnectEvent, ReconnectingSession};
+pub use pool::{PoolConfig, PoolStats, SessionPool, StartPacer};
+pub use port_forward::{ForwardState, PortForwardConfig, PortForwarder};
+pub use reconnect::{ReconnectConfig, ReconnectEvent, ReconnectingSession, RecoveryStatus};
 pub use session::{CloseReason, DocumentSpec, Session, SessionConfig, SessionManager};
 pub use shutdown::{install_signal_handlers, ShutdownSignal};
 

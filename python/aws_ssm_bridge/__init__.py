@@ -8,10 +8,8 @@ Open sessions, stream bytes and forward ports from Python, without the
 
     async def main():
         manager = await SessionManager.new()
-        async with await manager.start_session("i-0123456789abcdef0") as session:
-            await session.send(b"uname -a\\r")
-            async for chunk in session.output():
-                print(chunk.decode(errors="replace"), end="")
+        result = await manager.run_command("i-0123456789abcdef0", "uname -a")
+        print(result.outcome, result.exit_code, result.output)
 
     asyncio.run(main())
 
@@ -28,6 +26,7 @@ Credentials come from the standard AWS chain -- environment variables,
 from __future__ import annotations
 
 from ._internal import (
+    CommandResult,
     InteractiveShell,
     OutputStream,
     PortForwarder,
@@ -45,6 +44,7 @@ from ._internal import (
 )
 
 __all__ = [
+    "CommandResult",
     "SessionManager",
     "Session",
     "OutputStream",
@@ -64,7 +64,8 @@ __all__ = [
 ]
 
 
-async def connect(target: str, *, region: str | None = None, reason: str | None = None) -> Session:
+async def connect(target: str, *, region: str | None = None, reason: str | None = None,
+                  require_encryption: bool = False) -> Session:
     """Open a shell session in one call.
 
     Convenient for scripts. Starting several sessions? Build one
@@ -75,7 +76,7 @@ async def connect(target: str, *, region: str | None = None, reason: str | None 
     or use it as an async context manager before sending.
     """
     manager = await SessionManager.new(region=region)
-    return await manager.start_session(target, reason=reason)
+    return await manager.start_session(target, reason=reason, require_encryption=require_encryption)
 
 
 async def run_command(
@@ -84,32 +85,31 @@ async def run_command(
     *,
     region: str | None = None,
     timeout: float = 30.0,
-) -> str:
-    """Run one command and return everything it printed.
+    max_bytes: int = 8_388_608,
+    require_encryption: bool = False,
+    document_name: str | None = None,
+) -> CommandResult:
+    """Capture a bounded prefix and a separate completion and cleanup outcome.
 
-    Uses ``AWS-StartNonInteractiveCommand``, so there is no pty and no shell
-    prompt in the output. The session ends when the command exits; anything
-    still streaming after ``timeout`` seconds is discarded.
+    The deadline includes manager creation. Startup failures raise. After opening,
+    partial bytes remain available on timeout. Cancellation propagates and
+    schedules best-effort remote cleanup. No commands are replayed.
     """
     import asyncio
+    import math
 
-    manager = await SessionManager.new(region=region)
-    session = await manager.start_session(
-        target,
-        document_name="AWS-StartNonInteractiveCommand",
-        parameters={"command": [command]},
-    )
-
-    async def collect() -> str:
-        chunks = []
-        async for chunk in session.output():
-            chunks.append(chunk)
-        return b"".join(chunks).decode(errors="replace")
-
+    if not math.isfinite(timeout) or timeout <= 0 or max_bytes < 0:
+        raise ValueError("timeout must be positive and finite and max_bytes non-negative")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     try:
-        await session.wait_ready()
-        return await asyncio.wait_for(collect(), timeout=timeout)
-    except asyncio.TimeoutError:
-        return ""
-    finally:
-        await session.terminate()
+        manager = await asyncio.wait_for(SessionManager.new(region=region), timeout)
+    except asyncio.TimeoutError as error:
+        raise SsmTimeoutError("timeout creating the session manager") from error
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise SsmTimeoutError("timeout creating the session manager")
+    return await manager.run_command(
+        target, command, timeout=remaining, max_bytes=max_bytes,
+        require_encryption=require_encryption, document_name=document_name,
+    )

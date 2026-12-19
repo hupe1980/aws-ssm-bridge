@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
     branches: [main]
 
@@ -33,16 +33,19 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --features $FEATURES -- -D warnings
+        run: cargo clippy --all-targets --features "$FEATURES" -- -D warnings
 
       - name: Tests
-        run: cargo test --all-targets --features $FEATURES
+        run: cargo test --all-targets --features "$FEATURES"
+
+      - name: Check benchmark comparison controls
+        run: python3 scripts/performance.py --check-controls
 
       - name: Doc tests
-        run: cargo test --doc --features $FEATURES
+        run: cargo test --doc --features "$FEATURES"
 
       - name: Documentation builds without warnings
-        run: cargo doc --no-deps --features $FEATURES
+        run: cargo doc --no-deps --features "$FEATURES"
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -100,13 +103,7 @@ jobs:
       - name: Install and import
         run: |
           pip install target/wheels/*.whl
-          python - <<'PY'
-          import aws_ssm_bridge as m
-          # Every documented export must actually exist.
-          for name in m.__all__:
-              assert hasattr(m, name), f"missing export: {name}"
-          print("aws_ssm_bridge", m.__version__, "imported cleanly")
-          PY
+          python scripts/check_wheel.py
 
   platforms:
     name: Build (${{ matrix.os }})
@@ -150,7 +147,7 @@ jobs:
         # A short run per PR catches regressions in the network-facing parsers
         # without turning CI into a fuzzing farm.
         run: |
-          for target in fuzz_binary_protocol fuzz_handshake fuzz_acknowledge; do
+          for target in fuzz_binary_protocol fuzz_handshake fuzz_acknowledge fuzz_smux; do
             cargo fuzz run "$target" -- -max_total_time=60
           done
 

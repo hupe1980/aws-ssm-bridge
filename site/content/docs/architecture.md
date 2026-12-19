@@ -134,20 +134,20 @@ the task waits forever. This pattern appears in `SessionCore`, `ShutdownSignal`
 and `mux`; it is the single most common way to get this wrong.
 
 
+### Pool ownership
+
+Live queries only filter the registry. A snapshot of ended entries is released
+outside the registry lock. Concurrent callers share the session's completed
+release result. Only the caller removing the same handle records its failure.
+Cancellation before completion leaves ownership in the registry. An interrupted
+request can have reached AWS, so a later drain may retry it.
+
 ## Output fan-out
 
-Several readers may want the same byte stream: a terminal, a log tap, the smux
-demultiplexer. Each gets its own bounded queue.
-
-An earlier design used a `broadcast` channel, which silently drops the oldest
-messages when a receiver falls behind. For terminal output that is ugly; for
-smux framing it is fatal, because a dropped chunk desynchronises the frame parser
-and every subsequent byte is garbage attributed to the wrong stream.
-
-So a subscriber that fills its queue is **evicted**, and its stream reports
-`lagged()`. An explicit, observable failure beats silent corruption. The session
-and every other subscriber continue unaffected.
-
+The first reader has a reserved queue from opening. Later readers receive
+new data only. A full queue evicts that reader and sets `lagged()`. Exhausting
+the shared budget interrupts the session. `buffer_stats()` reports current
+and peak bytes and refused reservations.
 
 ## Port forwarding
 
@@ -179,7 +179,7 @@ then reading the reply. Collapsing both directions at once truncates that reply.
         ├── output fan-out ──────────────► your stream (survives reconnects)
         │        ▲
         │        │ pump
-        │   ┌────┴─────┐   closed()   ┌──────────┐    resume, else
+        │   ┌────┴─────┐   closed()   ┌──────────┐    resume or opt-in
         └──►│ Session  │─────────────►│supervisor│──► a new Session
             └──────────┘              └──────────┘
 ```
@@ -188,11 +188,16 @@ The supervisor waits on `closed()`, checks `CloseReason::is_recoverable()`, and
 retries with full-jitter exponential backoff. Your `OutputStream` is attached to
 the wrapper's fan-out, not to any individual session, so it spans the gap.
 
-It tries `ssm:ResumeSession` first, which keeps the same session and the same
-remote process. The sequence counters, the unacknowledged backlog, the reorder
-buffer and any negotiated cipher travel into the rebuilt channel — a resumed
-channel continues the agent's numbering rather than restarting it. A session that
-has timed out cannot be resumed, and is replaced instead.
+Recovery defaults to **resume only**. Grant `ssm:ResumeSession` on your own
+sessions. A successful resume keeps the session ID. It cannot certify what a
+remote program processed during an interruption. Check `status()` for identity,
+generation, output progress, delivery gaps and cleanup failures.
+
+Set `ReconnectConfig::allow_replacement` only when starting a fresh process is
+safe. Expiry can then start a new generation. A denied resume remains terminal.
+Use `PortForwarder::forward_reconnecting` for a stable listener with replacement
+enabled. Existing sockets close on route loss. Clients must reconnect after
+`subscribe()` reports the new route ready.
 
 Not every recoverable close is worth resuming: `CloseReason::is_resumable()`
 excludes `DeliveryFailed`, where the agent has already spent its retransmission
@@ -200,6 +205,15 @@ budget refusing the very backlog a resume would re-send. And nothing is retried
 after a clean `AgentClosed` — that would resurrect a session an operator
 deliberately ended.
 
+
+### Recovery signals
+
+The first wrapper reader is reserved before the pump starts. Later readers get
+new bytes only. The wrapper has a separate bounded fan-out. A replacement or
+resume must reach send readiness inside the recovery budget before observers
+see its generation. `subscribe_status()` exposes the latest snapshot, while
+`events()` is a broadcast for callers interested in transitions. First output
+and usable application state are separate observations.
 
 ## Concurrency choices
 
@@ -228,28 +242,6 @@ forever: a rare hang with no error and nothing in the logs.
 
 ## Testing
 
-| Layer | Approach |
-|:---|:---|
-| Framing | Unit tests pinning byte offsets, plus proptests for round-trip and corruption detection |
-| Reliability | Unit tests that manipulate timers directly rather than sleeping |
-| End to end | A mock Message Gateway speaking the real binary protocol |
-| Parsers | `cargo-fuzz` over everything that touches network bytes |
-
-The mock gateway is the interesting one. It can misbehave on demand — close
-after the handshake, go silent, reorder messages, refuse to acknowledge, close
-with an explanatory `Output` body, send a base64 encryption challenge, or skip
-the handshake like a pre-2.3 agent — so the failure paths are exercised rather
-than assumed:
-
-```rust
-let gateway = MockGateway::start(Behaviour::GoSilent).await;
-let session = Session::attach("s", gateway.url(), "t", config()).await?;
-session.wait_ready().await?;
-
-session.closed().await;   // the idle timeout must fire
-assert!(matches!(session.close_reason(), Some(CloseReason::PeerUnresponsive { .. })));
-```
-
-`Session::attach` exists for this — and for the real use case it also serves:
-opening a channel whose `StartSession` call happened somewhere else, such as a
-broker service that holds the IAM permissions.
+The mock gateway exercises reordering, stale connections, handshake failure
+and early output. Run `cargo test --locked` without AWS credentials. For
+latency and memory measurements, see [Performance](@/docs/performance.md).

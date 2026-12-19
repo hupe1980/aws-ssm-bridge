@@ -463,7 +463,7 @@ async fn the_agents_reason_for_closing_reaches_the_caller() {
         .close_reason()
         .unwrap()
         .to_string()
-        .contains("refused"));
+        .contains("remote detail available"));
 }
 
 /// Go marshals `[]byte` as base64; serde would marshal `Vec<u8>` as `[1,2,3]`.
@@ -619,4 +619,46 @@ async fn a_resize_queues_behind_pending_data() {
     );
 
     session.terminate().await.expect("terminate");
+}
+
+#[tokio::test]
+async fn shell_rejects_forwarding_before_publication() {
+    let gateway = MockGateway::start(Behaviour::SmuxEcho).await;
+    let session = connect(&gateway).await;
+    let mut output = session.output();
+    assert!(session.wait_ready().await.is_err());
+    assert!(!session.is_ready());
+    assert!(matches!(
+        session.close_reason(),
+        Some(CloseReason::Protocol(_))
+    ));
+    assert!(output.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn attached_open_times_out_without_an_owner() {
+    let gateway = MockGateway::start(Behaviour::WaitForDisconnect).await;
+    let mut cfg = config();
+    cfg.ready_timeout = Duration::from_millis(200);
+    let session = Session::attach("mock", gateway.url(), "token", cfg)
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.wait_ready().await,
+        Err(aws_ssm_bridge::Error::Timeout(_))
+    ));
+    assert!(session.is_closed());
+    session.terminate().await.unwrap();
+}
+
+#[test]
+fn diagnostics_omit_remote_detail_and_command_parameters() {
+    let reason = CloseReason::AgentClosed {
+        exit_code: None,
+        detail: Some("DETAIL_CANARY".into()),
+    };
+    let doc = aws_ssm_bridge::DocumentSpec::new(
+        &aws_ssm_bridge::documents::NonInteractiveCommand::new("COMMAND_CANARY"),
+    );
+    assert!(!format!("{reason} {reason:?} {doc:?}").contains("CANARY"));
 }

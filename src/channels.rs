@@ -17,6 +17,8 @@
 //! [`lagged`](OutputStream::lagged) — an explicit, observable failure instead of
 //! silent corruption.  Other subscribers and the session itself are unaffected.
 
+use crate::budget::{Budget, Charge};
+use crate::metrics::{self, names};
 use bytes::Bytes;
 use futures_util::Stream;
 use std::pin::Pin;
@@ -41,14 +43,14 @@ pub const DEFAULT_SUBSCRIBER_CAPACITY: usize = 8192;
 /// The stream ends when the session closes, or when this subscriber is evicted
 /// for falling too far behind — [`lagged`](Self::lagged) distinguishes the two.
 pub struct OutputStream {
-    rx: mpsc::Receiver<Bytes>,
+    rx: mpsc::Receiver<Queued>,
     lagged: Arc<AtomicBool>,
 }
 
 impl OutputStream {
     /// Receive the next chunk, or `None` once the stream has ended.
     pub async fn recv(&mut self) -> Option<Bytes> {
-        self.rx.recv().await
+        self.rx.recv().await.map(|item| item.data)
     }
 
     /// Whether this subscriber was evicted for falling behind.
@@ -74,7 +76,7 @@ impl Stream for OutputStream {
     type Item = Bytes;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Bytes>> {
-        self.rx.poll_recv(cx)
+        self.rx.poll_recv(cx).map(|item| item.map(|item| item.data))
     }
 }
 
@@ -87,22 +89,41 @@ impl std::fmt::Debug for OutputStream {
 }
 
 #[derive(Debug)]
+struct Queued {
+    data: Bytes,
+    _shared: Arc<Charge>,
+    _reader: Charge,
+}
+
+#[derive(Debug)]
 struct Subscriber {
-    tx: mpsc::Sender<Bytes>,
+    tx: mpsc::Sender<Queued>,
+    budget: Arc<Budget>,
     lagged: Arc<AtomicBool>,
 }
 
 /// Distributes agent output to every [`OutputStream`] subscriber.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct OutputFanout {
+    budget: Arc<Budget>,
+    reader_limit: usize,
     subscribers: Mutex<Vec<Subscriber>>,
     closed: AtomicBool,
 }
 
 impl OutputFanout {
-    /// Create an empty fan-out.
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self::bounded(Budget::new(64 << 20), 16 << 20)
+    }
+
+    pub(crate) fn bounded(budget: Arc<Budget>, reader_limit: usize) -> Self {
+        Self {
+            budget,
+            reader_limit,
+            closed: AtomicBool::new(false),
+            subscribers: Mutex::new(Vec::new()),
+        }
     }
 
     /// Add a subscriber with the given queue depth.
@@ -121,6 +142,7 @@ impl OutputFanout {
             return OutputStream::ended();
         }
         subscribers.push(Subscriber {
+            budget: Budget::new(self.reader_limit),
             tx,
             lagged: Arc::clone(&lagged),
         });
@@ -129,22 +151,36 @@ impl OutputFanout {
     }
 
     /// Deliver a chunk to every subscriber, evicting any that cannot keep up.
-    pub(crate) fn send(&self, data: Bytes) {
+    pub(crate) fn send(&self, data: Bytes) -> bool {
         let mut subscribers = self.lock();
-        subscribers.retain(|sub| match sub.tx.try_send(data.clone()) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                warn!(
-                    bytes = data.len(),
-                    "output subscriber is not keeping up; evicting it to protect the session"
-                );
-                // Publish the flag before dropping the sender so a consumer that
-                // wakes on the channel close is guaranteed to observe it.
-                sub.lagged.store(true, Ordering::Release);
-                false
+        if subscribers.is_empty() {
+            return true;
+        }
+        let shared = self.budget.reserve(data.len()).ok().map(Arc::new);
+        subscribers.retain(|sub| {
+            if sub.tx.is_closed() {
+                return false;
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            if let (Some(charge), Ok(reader), Ok(slot)) = (
+                &shared,
+                sub.budget.reserve(data.len()),
+                sub.tx.try_reserve(),
+            ) {
+                slot.send(Queued {
+                    data: data.clone(),
+                    _shared: charge.clone(),
+                    _reader: reader,
+                });
+                return true;
+            }
+            if !sub.tx.is_closed() {
+                sub.lagged.store(true, Ordering::Release);
+                metrics::counter(names::SUBSCRIBERS_EVICTED, 1);
+                warn!("output limit reached; evicting subscriber");
+            }
+            false
         });
+        shared.is_some()
     }
 
     /// End every subscriber's stream and reject future subscriptions.
@@ -165,6 +201,71 @@ impl OutputFanout {
 mod tests {
     use super::*;
     use futures_util::StreamExt;
+
+    #[tokio::test]
+    async fn shared_exhaustion_interrupts_readers_before_overcommit() {
+        let budget = Budget::new(4);
+        let fanout = OutputFanout::bounded(budget.clone(), 8);
+        let mut reader = fanout.subscribe(4);
+        assert!(fanout.send(Bytes::from_static(b"1234")));
+        assert!(!fanout.send(Bytes::from_static(b"!")));
+        assert!(reader.lagged());
+        assert_eq!(budget.stats().peak, 4);
+        assert_eq!(budget.stats().refused, 1);
+        assert_eq!(reader.recv().await.unwrap(), &b"1234"[..]);
+        assert!(reader.recv().await.is_none());
+        assert_eq!(budget.stats().retained, 0);
+    }
+
+    #[tokio::test]
+    async fn shared_bytes_release_after_last_consumer() {
+        for _ in 0..100 {
+            let budget = Budget::new(12);
+            let fanout = OutputFanout::bounded(budget.clone(), 4);
+            let mut fast = fanout.subscribe(8);
+            let mut slow = fanout.subscribe(8);
+            let data = Bytes::from_static(b"four");
+            fanout.send(data.clone());
+            assert_eq!(fast.recv().await, Some(data.clone()));
+            assert_eq!(budget.stats().retained, 4);
+            fanout.send(Bytes::from_static(b"x"));
+            assert_eq!(fast.recv().await.unwrap(), b"x"[..]);
+            assert_eq!(slow.recv().await, Some(data));
+            assert!(slow.recv().await.is_none() && slow.lagged());
+            assert!(!fast.lagged());
+            assert_eq!(budget.stats().retained, 0);
+            assert_eq!(budget.stats().peak, 5);
+        }
+    }
+
+    #[tokio::test]
+    async fn seeded_pressure_and_shutdown_return_all_charges() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(904);
+        for _ in 0..100 {
+            let limit = rng.gen_range(2..4096);
+            let budget = Budget::new(limit + 1);
+            let fanout = OutputFanout::bounded(budget.clone(), limit);
+            let mut fast = fanout.subscribe(4);
+            let mut slow = fanout.subscribe(4);
+            for size in [limit - 1, 1, 1] {
+                let bytes = Bytes::from(vec![rng.gen(); size]);
+                assert!(fanout.send(bytes.clone()));
+                assert_eq!(fast.recv().await.unwrap(), bytes);
+            }
+            assert!(slow.lagged());
+            assert!(!fast.lagged());
+            assert_eq!(budget.stats().peak, limit + 1);
+            assert!(budget.reserve(2).is_err());
+            if rng.gen_bool(0.5) {
+                while slow.recv().await.is_some() {}
+            }
+            drop(slow);
+            fanout.close();
+            assert!(fast.recv().await.is_none());
+            assert_eq!(budget.stats().retained, 0);
+        }
+    }
 
     #[tokio::test]
     async fn every_subscriber_sees_every_chunk() {

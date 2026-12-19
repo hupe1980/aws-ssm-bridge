@@ -1,6 +1,6 @@
 [package]
 name = "aws-ssm-bridge"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 # Set by the AWS SDK, not by this crate's own code: aws-config and the
 # aws-sdk-* crates declare 1.94.1, and aws-sigv4 pulls in a `digest` whose
@@ -10,10 +10,11 @@ authors = ["hupe1980"]
 license = "MIT"
 repository = "https://github.com/hupe1980/aws-ssm-bridge"
 homepage = "https://hupe1980.github.io/aws-ssm-bridge/"
-description = "Rust library implementing the AWS Systems Manager Session Manager protocol"
+description = "Async AWS SSM Session Manager client for Rust with command capture, shell sessions and TCP port forwarding"
 keywords = ["aws", "ssm", "session-manager", "port-forwarding", "async"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
+exclude = ["/.github", "/site/public", "/site/templates", "/site/static", "/site/sass", "/site/content", "/python_examples"]
 
 [lib]
 name = "aws_ssm_bridge"
@@ -113,7 +114,7 @@ pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"], optional
 # real `SessionManager` at a fake SSM endpoint. Neither crate is new to the tree.
 aws-config = { version = "1.5", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-credential-types = "1.2"
-tokio = { version = "1.40", features = ["full"] }
+tokio = { version = "1.40", features = ["full", "test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures = "0.3"
 criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }

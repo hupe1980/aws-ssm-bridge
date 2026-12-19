@@ -1,11 +1,16 @@
 import asyncio
 from aws_ssm_bridge import SessionManager
 
-async def main():
+
+async def main() -> None:
     manager = await SessionManager.new()
-    async with await manager.start_session("i-0123456789abcdef0") as session:
-        await session.send(b"uname -a\r")
-        async for chunk in session.output():
-            print(chunk.decode(errors="replace"), end="")
+    result = await manager.run_command("i-0123456789abcdef0", "uname -a")
+    if result.success:
+        print(result.output.decode(errors="replace"), end="")
+    else:
+        raise SystemExit(
+            f"{result.outcome}, exit={result.exit_code}, cleanup={result.cleanup_error}"
+        )
+
 
 asyncio.run(main())

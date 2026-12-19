@@ -1,4 +1,4 @@
-//! Typed wrappers for the AWS-managed Session Manager documents.
+//! Typed parameters for Session Manager documents.
 //!
 //! `StartSession` takes a document name and a `HashMap<String, Vec<String>>` of
 //! parameters. Getting a key wrong there fails at runtime, in the API response,
@@ -14,8 +14,8 @@
 //! | `AWS-StartInteractiveCommand` | [`InteractiveCommand`] | Run a command with a pty attached |
 //! | `AWS-StartNonInteractiveCommand` | [`NonInteractiveCommand`] | Run a command without a pty |
 //!
-//! Non-interactive *fleet* automation (`AWS-RunShellScript` and friends) belongs
-//! to Run Command, a different service; those documents will not start a session.
+//! Systems Manager Run Command documents such as `AWS-RunShellScript` cannot
+//! start a session. Check session document availability in your region.
 //!
 //! # Session types and port forwarding
 //!

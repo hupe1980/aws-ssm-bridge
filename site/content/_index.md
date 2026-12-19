@@ -1,5 +1,5 @@
 +++
 title = "aws-ssm-bridge"
-description = "Open AWS Systems Manager Session Manager sessions from Rust or Python — shell, port forwarding and KMS-encrypted sessions — with no session-manager-plugin binary and no subprocess."
+description = "Run commands, stream shells and forward TCP ports through AWS SSM Session Manager in Rust or Python. Connect from Tokio or asyncio without a CLI plugin."
 template = "index.html"
 +++

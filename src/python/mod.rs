@@ -42,7 +42,7 @@ use exceptions::*;
 pub(crate) fn to_py_err(error: crate::Error) -> PyErr {
     use crate::Error;
     match error {
-        Error::Aws { message, .. } => SsmAwsError::new_err(message),
+        error @ Error::Aws { .. } => SsmAwsError::new_err(error.to_string()),
         Error::Protocol(message) => SsmProtocolError::new_err(message),
         Error::Transport(message) => SsmTransportError::new_err(message),
         Error::SessionClosed(message) => SsmClosedError::new_err(message),
@@ -93,6 +93,7 @@ fn configure_logging(level: &str) -> PyResult<()> {
 
 #[pymodule]
 fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<session::PyCommandResult>()?;
     m.add_class::<PySessionManager>()?;
     m.add_class::<PySession>()?;
     m.add_class::<PyOutputStream>()?;

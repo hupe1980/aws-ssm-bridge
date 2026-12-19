@@ -127,61 +127,152 @@ impl EndpointPolicy {
         let url = url::Url::parse(raw)
             .map_err(|e| Error::Config(format!("stream URL is not a valid URL: {e}")))?;
 
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || raw
+                .bytes()
+                .any(|b| b.is_ascii_control() || b == b'\\' || b == b' ')
+        {
+            return Err(Error::Config(
+                "invalid stream URL authority or fragment".into(),
+            ));
+        }
         if self == EndpointPolicy::AllowAny {
             return match url.scheme() {
                 "ws" | "wss" => Ok(()),
-                other => Err(Error::Config(format!(
-                    "stream URL scheme must be ws or wss, got {other}"
-                ))),
+                _ => Err(Error::Config("stream URL scheme must be ws or wss".into())),
             };
         }
-
-        if url.scheme() != "wss" {
-            return Err(Error::Config(format!(
-                "stream URL must use wss://, got {}://",
-                url.scheme()
-            )));
+        if url.scheme() != "wss" || url.port_or_known_default() != Some(443) {
+            return Err(Error::Config(
+                "stream URL must use wss:// on port 443".into(),
+            ));
         }
-
-        let host = url
-            .host_str()
-            .ok_or_else(|| Error::Config("stream URL has no host".into()))?;
-
-        let in_aws = host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn");
-        // Require a whole label to be the service name, so `evil-ssmmessages…`
-        // and `…ssmmessages.attacker.com` are both rejected while the VPC
-        // endpoint form `vpce-….ssmmessages.<region>.vpce.amazonaws.com` passes.
-        let is_ssm = host
-            .split('.')
-            .any(|label| label == "ssmmessages" || label.starts_with("ssmmessages-"));
-
-        if in_aws && is_ssm {
-            Ok(())
-        } else {
-            Err(Error::Config(format!(
-                "refusing to connect to {host}: not an AWS SSM messages endpoint. \
-                 Set SessionConfig::endpoint_policy to EndpointPolicy::AllowAny to override."
-            )))
+        let host = url.host_str().unwrap_or_default();
+        let regional = host
+            .strip_suffix(".amazonaws.com")
+            .or_else(|| host.strip_suffix(".amazonaws.com.cn"));
+        let approved = regional.is_some_and(|prefix| {
+            let labels: Vec<_> = prefix.split('.').collect();
+            let region = match labels.as_slice() {
+                ["ssmmessages" | "ssmmessages-fips", region] => region,
+                [id, "ssmmessages" | "ssmmessages-fips", region, "vpce"]
+                    if id.starts_with("vpce-") && id.len() > 5 =>
+                {
+                    region
+                }
+                _ => return false,
+            };
+            region.split('-').count() >= 3
+                && region.split('-').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                })
+                && region.ends_with(|c: char| c.is_ascii_digit())
+        });
+        if !approved {
+            return Err(Error::Config(
+                "expected an AWS SSM messages endpoint; verify region and PrivateLink DNS".into(),
+            ));
         }
+        Ok(())
     }
 }
 
-/// Strip credentials from a URL before it reaches a log line.
-fn sanitize_url(raw: &str) -> String {
-    match url::Url::parse(raw) {
-        Ok(mut url) => {
-            let kept: Vec<(String, String)> = url
-                .query_pairs()
-                .filter(|(k, _)| !k.eq_ignore_ascii_case("tokenValue"))
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-            url.set_query(None);
-            if !kept.is_empty() {
-                url.query_pairs_mut().extend_pairs(kept);
-            }
-            url.into()
+/// Caller intent is independent of the mode reported by the remote peer.
+#[derive(Debug)]
+pub(crate) struct Intent {
+    port: bool,
+    ssh: bool,
+    local_port: String,
+    require_encryption: bool,
+}
+
+impl Intent {
+    pub(crate) fn new(config: &crate::SessionConfig) -> Self {
+        let doc = config.document.as_ref();
+        Self {
+            port: config.session_type() == crate::SessionType::Port,
+            ssh: doc.is_some_and(|d| d.name == "AWS-StartSSHSession"),
+            local_port: doc
+                .and_then(|d| d.parameters.get("localPortNumber"))
+                .and_then(|v| v.first())
+                .map(|s| s.trim())
+                .filter(|v| !v.is_empty())
+                .unwrap_or("0")
+                .into(),
+            require_encryption: config.require_encryption,
         }
-        Err(_) => "<unparseable URL>".to_owned(),
+    }
+
+    fn validate(&self, request: &HandshakeRequest) -> Result<()> {
+        use handshake::ActionType;
+        let mut types = request
+            .requested_client_actions
+            .iter()
+            .filter(|a| a.action_type == ActionType::SessionType);
+        let params = types
+            .next()
+            .map(|a| &a.action_parameters)
+            .ok_or_else(|| Error::protocol("missing agent session type"))?;
+        let keys = request
+            .requested_client_actions
+            .iter()
+            .filter(|a| a.action_type == ActionType::KmsEncryption)
+            .count();
+        if types.next().is_some() || keys > 1 {
+            return Err(Error::protocol("duplicate handshake action"));
+        }
+        if self.require_encryption && keys != 1 {
+            return Err(Error::Crypto(
+                "session requires KMS encryption; check session preferences".into(),
+            ));
+        }
+        match params["SessionType"].as_str() {
+            Some("Standard_Stream" | "InteractiveCommands" | "NonInteractiveCommands")
+                if !self.port && !self.ssh =>
+            {
+                Ok(())
+            }
+            Some("Port") if self.port || self.ssh => {
+                let props = &params["Properties"];
+                let port = props["localPortNumber"].as_str().unwrap_or("").trim();
+                let kind = props["type"].as_str().unwrap_or("");
+                if !(props.is_null() || props.is_object())
+                    || [
+                        "localPortNumber",
+                        "localConnectionType",
+                        "localUnixSocket",
+                        "type",
+                    ]
+                    .iter()
+                    .any(|key| props.get(*key).is_some_and(|v| !v.is_string()))
+                    || !matches!(
+                        props["localConnectionType"].as_str(),
+                        None | Some("" | "tcp")
+                    )
+                    || props["localUnixSocket"]
+                        .as_str()
+                        .is_some_and(|v| !v.is_empty())
+                    || (self.ssh
+                        && (kind == "LocalPortForwarding" || !port.is_empty() && port != "0"))
+                    || (self.port
+                        && (!matches!(kind, "" | "LocalPortForwarding")
+                            || (if port.is_empty() { "0" } else { port }) != self.local_port))
+                {
+                    return Err(Error::protocol(
+                        "agent listener conflicts with requested session",
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(Error::protocol(
+                "agent session type conflicts with requested document",
+            )),
+        }
     }
 }
 
@@ -251,6 +342,9 @@ pub(crate) struct Continuity {
     pub expected: std::sync::atomic::AtomicI64,
     /// Out-of-order inbound messages.
     pub incoming: IncomingBuffer,
+    pub(crate) budget: Arc<crate::budget::Budget>,
+    pub(crate) reader_limit: usize,
+    confirmed: std::sync::atomic::AtomicBool,
     /// The negotiated session cipher, if any.
     ///
     /// A resume does **not** re-run the handshake, so there is nothing to
@@ -265,12 +359,15 @@ impl Continuity {
     /// A resumed session does not build a new one — it keeps the `Arc`, which
     /// is what makes the counters, the unacknowledged backlog, the reorder
     /// buffer and the cipher continuous across the rebuilt channel.
-    pub(crate) fn fresh() -> Arc<Self> {
+    pub(crate) fn fresh(config: &crate::SessionConfig) -> Arc<Self> {
         Arc::new(Self {
             sequence: tokio::sync::Mutex::new(0),
             outgoing: OutgoingBuffer::new(MESSAGE_BUFFER_CAPACITY, MAX_RETRANSMIT_ATTEMPTS),
             expected: std::sync::atomic::AtomicI64::new(0),
             incoming: IncomingBuffer::new(MESSAGE_BUFFER_CAPACITY),
+            budget: crate::budget::Budget::new(config.buffer_bytes),
+            reader_limit: config.output_bytes,
+            confirmed: std::sync::atomic::AtomicBool::new(false),
             crypto: OnceLock::new(),
         })
     }
@@ -296,6 +393,7 @@ impl std::fmt::Debug for Continuity {
 
 /// Everything the data channel needs to establish itself.
 pub(crate) struct ConnectionParams {
+    pub intent: Intent,
     pub session_id: String,
     pub target: String,
     pub stream_url: String,
@@ -334,12 +432,12 @@ pub(crate) async fn connect(
 ) -> Result<(mpsc::Sender<Command>, Vec<JoinHandle<()>>)> {
     params.endpoint_policy.validate(&params.stream_url)?;
 
-    info!(
-        url = %sanitize_url(&params.stream_url),
-        "opening SSM data channel"
-    );
-
-    let ws = dial(&params.stream_url, params.signer.as_ref()).await?;
+    info!("opening SSM data channel");
+    let signer = params
+        .signer
+        .as_ref()
+        .filter(|_| params.endpoint_policy == EndpointPolicy::AwsOnly);
+    let ws = dial(&params.stream_url, signer).await?;
     let (mut sink, source) = ws.split();
 
     // Authenticate the channel before anything else is written to it.
@@ -354,13 +452,14 @@ pub(crate) async fn connect(
     let open_json = Zeroizing::new(serde_json::to_string(&open)?);
     sink.send(Message::Text(open_json.as_str().into()))
         .await
-        .map_err(|e| Error::transport(format!("failed to open the data channel: {e}")))?;
+        .map_err(|_| Error::transport("failed to open the data channel"))?;
     debug!("data channel open message sent");
 
     let (writer_tx, writer_rx) = mpsc::channel::<Message>(WRITER_QUEUE_DEPTH);
     let (command_tx, command_rx) = mpsc::channel::<Command>(COMMAND_QUEUE_DEPTH);
 
     let shared = Arc::new(ChannelState {
+        intent: params.intent,
         core: Arc::clone(&core),
         writer_tx: writer_tx.clone(),
         stream: Arc::clone(&params.continuity),
@@ -428,13 +527,18 @@ async fn dial(url: &str, signer: Option<&UpgradeSigner>) -> Result<WsStream> {
                 // An HTTP rejection means the token or signature is bad; a TLS
                 // failure means the trust chain is wrong. Neither improves on
                 // a second attempt, and retrying just delays a clear error.
-                let retriable = matches!(e, tungstenite::Error::Io(_));
-                if !retriable || attempt == CONNECT_ATTEMPTS {
+                let tungstenite::Error::Io(io) = e else {
+                    return Err(Error::protocol(
+                        "WebSocket upgrade refused; check TLS, signing and token validity",
+                    ));
+                };
+                if attempt == CONNECT_ATTEMPTS {
                     return Err(Error::transport(format!(
-                        "could not open the SSM WebSocket: {e}"
+                        "WebSocket connection failed ({:?}); check network access",
+                        io.kind()
                     )));
                 }
-                warn!(attempt, error = %e, "WebSocket dial failed; retrying");
+                warn!(attempt, kind = ?io.kind(), "WebSocket dial failed; retrying");
                 tokio::time::sleep(backoff).await;
                 backoff *= 2;
             }
@@ -461,6 +565,7 @@ impl<T> Mutexed<T> {
 
 /// State shared by every task driving one data channel.
 struct ChannelState {
+    intent: Intent,
     core: Arc<SessionCore>,
     writer_tx: mpsc::Sender<Message>,
     /// Sequence and buffer state shared with whatever channel replaces this
@@ -472,6 +577,25 @@ struct ChannelState {
 }
 
 impl ChannelState {
+    fn confirmed(&self) -> bool {
+        self.stream
+            .confirmed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn resume_publication(&self) {
+        if self.confirmed() {
+            self.core.set_sendable(true);
+        }
+    }
+
+    fn confirm(&self) {
+        self.stream
+            .confirmed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.core.set_sendable(true);
+    }
+
     fn mark_inbound(&self) {
         *self.last_inbound.lock() = Instant::now();
     }
@@ -507,13 +631,13 @@ async fn writer_task(mut sink: WsSink, mut rx: mpsc::Receiver<Message>, core: Ar
             () = core.closed() => break,
             message = rx.recv() => {
                 let Some(message) = message else { break };
-                if let Err(e) = sink.send(message).await {
+                if sink.send(message).await.is_err() {
                     // Distinguish a socket dying under us from an orderly close
                     // that the reader has already reported.
                     if core.is_closed() {
-                        debug!(error = %e, "write failed during shutdown");
+                        debug!("write failed during shutdown");
                     } else {
-                        core.close(CloseReason::Transport(format!("WebSocket write failed: {e}")));
+                        core.close(CloseReason::Transport("WebSocket write failed".into()));
                     }
                     break;
                 }
@@ -656,7 +780,13 @@ async fn command_task(mut rx: mpsc::Receiver<Command>, state: Arc<ChannelState>)
                 debug!(error = %e, "send failed during shutdown");
             } else {
                 error!(error = %e, "failed to send on the data channel");
-                state.core.close(CloseReason::Transport(e.to_string()));
+                state
+                    .core
+                    .close(if matches!(e, Error::Crypto(_) | Error::Config(_)) {
+                        CloseReason::Protocol(e.to_string())
+                    } else {
+                        CloseReason::Transport(e.to_string())
+                    });
             }
             break;
         }
@@ -706,6 +836,12 @@ async fn send_payload(
     )
     .serialize();
 
+    // Protocol control traffic has its own count-bounded queue allowance.
+    let wire = if payload_type == PayloadType::Output {
+        state.stream.budget.track(wire)?
+    } else {
+        wire
+    };
     // Wait for buffer room rather than dropping: an unacknowledged backlog means
     // the agent is behind, and discarding a message would stall its in-order
     // stream permanently.
@@ -753,6 +889,7 @@ struct ReaderState {
     /// task — see [`Continuity`].
     stream: Arc<Continuity>,
     handshake_started: Option<Instant>,
+    challenge_answered: bool,
 }
 
 impl ReaderState {
@@ -776,6 +913,7 @@ async fn reader_task(mut source: WsSource, state: Arc<ChannelState>, handshake: 
         handshake,
         stream: Arc::clone(&state.stream),
         handshake_started: None,
+        challenge_answered: false,
     };
 
     let reason = loop {
@@ -812,7 +950,21 @@ async fn reader_task(mut source: WsSource, state: Arc<ChannelState>, handshake: 
                 }
             }
             Some(Ok(Message::Close(frame))) => {
-                info!(?frame, "gateway closed the WebSocket");
+                use tungstenite::protocol::frame::coding::CloseCode;
+                if let Some(close) = &frame {
+                    if close.code != CloseCode::Normal {
+                        let code = u16::from(close.code);
+                        let message = format!("WebSocket closed with code {code}");
+                        break match close.code {
+                            CloseCode::Away
+                            | CloseCode::Restart
+                            | CloseCode::Again
+                            | CloseCode::Error => CloseReason::Transport(message),
+                            _ => CloseReason::Protocol(message),
+                        };
+                    }
+                }
+                info!("gateway closed the WebSocket");
                 break CloseReason::AgentClosed {
                     exit_code: state.core.exit_code(),
                     detail: frame.and_then(|f| {
@@ -824,7 +976,7 @@ async fn reader_task(mut source: WsSource, state: Arc<ChannelState>, handshake: 
             // tungstenite answers pings itself; nothing to do beyond the
             // liveness update already recorded above.
             Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
-            Some(Err(e)) => break CloseReason::Transport(format!("WebSocket read failed: {e}")),
+            Some(Err(_)) => break CloseReason::Transport("WebSocket read failed".into()),
             None => break CloseReason::Transport("WebSocket stream ended".into()),
         }
     };
@@ -839,7 +991,7 @@ fn handle_text(state: &ChannelState, text: &str) -> Option<CloseReason> {
     match text.trim() {
         "start_publication" => {
             debug!("gateway is ready to receive (text start_publication)");
-            state.core.set_sendable(true);
+            state.resume_publication();
             None
         }
         "pause_publication" => {
@@ -852,7 +1004,7 @@ fn handle_text(state: &ChannelState, text: &str) -> Option<CloseReason> {
             detail: None,
         }),
         other => {
-            debug!(preview = %truncate(other, 200), "ignoring unrecognised text frame");
+            debug!(length = other.len(), "ignoring unrecognised text frame");
             None
         }
     }
@@ -877,7 +1029,7 @@ async fn route(
         }
         MessageType::StartPublication => {
             debug!("gateway is ready to receive");
-            state.core.set_sendable(true);
+            state.resume_publication();
             Ok(())
         }
         MessageType::PausePublication => {
@@ -887,7 +1039,7 @@ async fn route(
         }
         MessageType::ChannelClosed => {
             let detail = channel_closed_detail(&message.payload);
-            info!(detail = ?detail, "agent closed the channel");
+            info!("agent closed the channel");
             state.core.close(CloseReason::AgentClosed {
                 exit_code: state.core.exit_code(),
                 detail,
@@ -928,7 +1080,11 @@ async fn route_stream_data(
         }
         Ord::Greater => {
             let sequence = message.sequence_number;
-            if reader.stream.incoming.insert(message.clone()) {
+            if reader
+                .stream
+                .incoming
+                .insert_charged(&message, &reader.stream.budget)?
+            {
                 acknowledge(state, &message, false);
                 trace!(
                     sequence,
@@ -977,6 +1133,16 @@ fn acknowledge(state: &ChannelState, message: &ClientMessage, sequential: bool) 
     }
 }
 
+// The agent sends "EXIT_CODE: N" on a type 12 frame when separate streams
+// are enabled. Never look for this marker in ordinary process output.
+fn parse_exit_code(payload: &[u8]) -> Option<i32> {
+    let text = std::str::from_utf8(payload).ok()?.trim();
+    text.strip_prefix("EXIT_CODE: ")
+        .unwrap_or(text)
+        .parse()
+        .ok()
+}
+
 /// Act on one in-order stream-data message.
 async fn deliver(
     state: &ChannelState,
@@ -985,24 +1151,31 @@ async fn deliver(
 ) -> Result<()> {
     match message.payload_type {
         PayloadType::Output | PayloadType::StdErr | PayloadType::Undefined => {
-            // Agents older than the handshake protocol start streaming
-            // immediately. Seeing output before any handshake means this is one
-            // of them, and we may start sending.
-            if !state.core.is_sendable() {
-                debug!("agent sent output without a handshake; enabling sending");
-                state.core.set_sendable(true);
+            if !state.confirmed() {
+                if state.intent.require_encryption
+                    || state.intent.port
+                    || state.intent.ssh
+                    || reader.handshake.state() != handshake::HandshakeState::AwaitingRequest
+                {
+                    return Err(Error::protocol(
+                        "unexpected output before required handshake completion",
+                    ));
+                }
+                state.confirm();
             }
             if message.payload.is_empty() {
                 return Ok(());
             }
             let payload = decrypt_if_needed(state, &message)?;
-            state.core.emit_output(payload);
+            // Avoid retaining the frame header or a larger WebSocket backing buffer.
+            state.core.emit_output(Bytes::copy_from_slice(&payload));
             Ok(())
         }
 
         PayloadType::HandshakeRequest => {
             let request: HandshakeRequest = serde_json::from_slice(&message.payload)
-                .map_err(|e| Error::protocol(format!("malformed HandshakeRequest: {e}")))?;
+                .map_err(|_| Error::protocol("malformed HandshakeRequest"))?;
+            state.intent.validate(&request)?;
             reader.handshake_started.get_or_insert_with(Instant::now);
 
             let Some(response) = reader.handshake.on_request(request).await? else {
@@ -1032,33 +1205,45 @@ async fn deliver(
 
         PayloadType::HandshakeComplete => {
             let complete: HandshakeComplete = serde_json::from_slice(&message.payload)
-                .map_err(|e| Error::protocol(format!("malformed HandshakeComplete: {e}")))?;
+                .map_err(|_| Error::protocol("malformed HandshakeComplete"))?;
             let banner = reader.handshake.on_complete(complete)?;
             if let Some(started) = reader.handshake_started.take() {
                 metrics::histogram(names::HANDSHAKE_SECONDS, started.elapsed().as_secs_f64());
             }
+            if (state.intent.require_encryption && state.core.crypto().is_none())
+                || (state.core.crypto().is_some() && !reader.challenge_answered)
+            {
+                return Err(Error::Crypto("KMS challenge was not confirmed".into()));
+            }
             state.core.set_session_banner(banner);
-            state.core.set_sendable(true);
+            state.confirm();
             Ok(())
         }
 
         PayloadType::EncChallengeRequest => {
             let request: EncryptionChallengeRequest = serde_json::from_slice(&message.payload)
-                .map_err(|e| Error::protocol(format!("malformed encryption challenge: {e}")))?;
+                .map_err(|_| Error::protocol("malformed encryption challenge"))?;
             let response = reader.handshake.answer_challenge(&request)?;
             let payload = Bytes::from(serde_json::to_vec(&response)?);
             send_payload(state, PayloadType::EncChallengeResponse, payload).await?;
+            reader.challenge_answered = true;
             debug!("answered the agent's encryption challenge");
             Ok(())
         }
 
         PayloadType::ExitCode => {
+            if !state.confirmed()
+                && (state.intent.require_encryption || state.core.crypto().is_some())
+            {
+                return Err(Error::protocol(
+                    "exit before protected session confirmation",
+                ));
+            }
             let payload = decrypt_if_needed(state, &message)?;
-            let exit_code = std::str::from_utf8(&payload)
-                .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok());
-            info!(?exit_code, "remote process exited");
-            state.core.set_exit_code(exit_code);
+            let code =
+                parse_exit_code(&payload).ok_or_else(|| Error::protocol("invalid exit status"))?;
+            info!(code, "remote process exited");
+            state.core.set_exit_code(code)?;
             Ok(())
         }
 
@@ -1077,11 +1262,9 @@ async fn deliver(
             Ok(())
         }
 
-        PayloadType::Error => {
-            let text = String::from_utf8_lossy(&message.payload);
-            warn!(error = %truncate(&text, 500), "agent reported an error");
-            Ok(())
-        }
+        PayloadType::Error => Err(Error::protocol(
+            "agent reported an error; check target session logs",
+        )),
 
         other => {
             debug!(payload_type = ?other, "ignoring an unhandled payload type");
@@ -1116,7 +1299,10 @@ fn decrypt_if_needed(state: &ChannelState, message: &ClientMessage) -> Result<By
         Some(crypto) if message.payload_type.is_encrypted_inbound() => {
             crypto.decrypt(&message.payload)
         }
-        _ => Ok(message.payload.clone()),
+        Some(_) => Err(Error::protocol(
+            "unprotected data type on encrypted channel",
+        )),
+        None => Ok(message.payload.clone()),
     }
 }
 
@@ -1134,6 +1320,81 @@ fn truncate(text: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kms")]
+    #[tokio::test]
+    async fn resumed_protected_channel_stops_at_key_limit() {
+        let config = crate::SessionConfig::new("mock");
+        let stream = Continuity::fresh(&config);
+        let original = SessionCore::new("id".into(), 8, stream.clone());
+        original.set_crypto(Arc::new(crate::crypto::SessionCrypto::test_key(8)));
+        original.crypto().unwrap().encrypt(b"first").unwrap();
+        original.close(CloseReason::Transport("disconnect".into()));
+        let core = Arc::new(SessionCore::new("id".into(), 8, stream.clone()));
+        // The first successful use plus 99 concurrent operations on both
+        // sides of the handoff must share the same eight-use ceiling.
+        let successes = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..99)
+                .map(|i| {
+                    let key = if i % 2 == 0 {
+                        original.crypto()
+                    } else {
+                        core.crypto()
+                    }
+                    .unwrap();
+                    scope.spawn(move || key.encrypt(b"payload").is_ok())
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| usize::from(job.join().unwrap()))
+                .sum::<usize>()
+        });
+        assert_eq!(successes, 7);
+        let (writer_tx, mut frames) = mpsc::channel(1);
+        let state = Arc::new(ChannelState {
+            intent: Intent::new(&config),
+            core: core.clone(),
+            writer_tx,
+            stream,
+            last_inbound: Mutexed::new(Instant::now()),
+            chunk_size: 128,
+        });
+        state.confirm();
+        let undefined = ClientMessage::new(
+            MessageType::OutputStreamData,
+            0,
+            PayloadType::Undefined,
+            Bytes::from_static(b"unprotected"),
+        );
+        assert!(decrypt_if_needed(&state, &undefined).is_err());
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Command::Data(Bytes::from_static(b"second")))
+            .await
+            .unwrap();
+        drop(tx);
+        command_task(rx, state).await;
+        assert!(core
+            .close_reason()
+            .unwrap()
+            .to_string()
+            .contains("key exhausted"));
+        assert!(frames.recv().await.is_none());
+    }
+
+    #[test]
+    fn typed_exit_status_requires_a_complete_number() {
+        assert_eq!(super::parse_exit_code(b"EXIT_CODE: 0"), Some(0));
+        assert_eq!(super::parse_exit_code(b"EXIT_CODE: 23"), Some(23));
+        assert_eq!(super::parse_exit_code(b"-1"), Some(-1));
+        for invalid in [
+            b"EXIT_CODE: ".as_slice(),
+            b"EXIT_CODE: 0 error",
+            b"4294967296",
+            b"\xff",
+        ] {
+            assert_eq!(super::parse_exit_code(invalid), None);
+        }
+    }
 
     #[test]
     fn aws_endpoints_are_accepted() {
@@ -1197,27 +1458,16 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_url_strips_the_token_and_keeps_everything_else() {
-        let raw = "wss://ssmmessages.us-east-1.amazonaws.com/v1/data-channel/abc\
-                   ?role=publish&tokenValue=SECRET&cell-number=7";
-        let clean = sanitize_url(raw);
-        assert!(!clean.contains("SECRET"), "{clean}");
-        assert!(!clean.contains("tokenValue"), "{clean}");
-        assert!(clean.contains("role=publish"), "{clean}");
-        assert!(clean.contains("cell-number=7"), "{clean}");
-    }
-
-    #[test]
-    fn sanitize_url_is_case_insensitive_about_the_token_parameter() {
-        let clean = sanitize_url("wss://h.amazonaws.com/?TokenValue=a&TOKENVALUE=b&tokenvalue=c");
-        for secret in ["a", "b", "c"] {
-            assert!(!clean.contains(&format!("={secret}")), "{clean}");
+    fn rejects_ambiguous_origins_without_echoing_credentials() {
+        for url in [
+            "wss://ssmmessages.us-east-1.s3.amazonaws.com/?X-Amz-Signature=SECRET",
+            "wss://ssmmessages-other.us-east-1.amazonaws.com/?tokenValue=SECRET",
+            "wss://SECRET@ssmmessages.us-east-1.amazonaws.com",
+            "wss://ssmmessages.us-east-1.amazonaws.com:8080/#SECRET",
+        ] {
+            let err = EndpointPolicy::AwsOnly.validate(url).unwrap_err();
+            assert!(!format!("{err:?}").contains("SECRET"));
         }
-    }
-
-    #[test]
-    fn sanitize_url_handles_garbage() {
-        assert_eq!(sanitize_url("not a url"), "<unparseable URL>");
     }
 
     /// The token must never reach the URL: it would land in proxy logs and in

@@ -6,38 +6,22 @@ template = "section.html"
 page_template = "page.html"
 +++
 
-Five pages, in the order most people need them.
+Choose the outcome you need.
 
-| Page | What it covers |
-|:---|:---|
-| [Getting started](@/docs/getting-started.md) | Credentials, your first session, port forwarding, and the errors you will actually hit |
-| [Architecture](@/docs/architecture.md) | How the crate is put together, and the reasoning behind the parts that are not obvious |
-| [Wire protocol](@/docs/protocol.md) | What travels between a client and the SSM agent, and where the traps are |
-| [Security](@/docs/security.md) | What is defended against, how, and what explicitly is not |
-| [Python](@/docs/python.md) | The full async binding surface |
+| Task | Guide |
+|---|---|
+| Run a command and distinguish empty success from missing status | [Rust](@/docs/getting-started.md#your-first-session) · [Python](@/docs/python.md#quick-start) |
+| Route TCP connections to a managed node | [Port forwarding](@/docs/getting-started.md#port-forwarding) |
+| Recover a shell or listener after a disconnect | [Recovery](@/docs/getting-started.md#surviving-disconnects) |
+| Pace starts and release ended sessions | [Session pools](@/docs/getting-started.md#many-instances-at-once) |
+| Understand resource limits and encryption | [Security](@/docs/security.md) |
+| Trace an interrupted capture | [Wire protocol](@/docs/protocol.md#terminal-integrity) · [Architecture](@/docs/architecture.md) |
+| Investigate latency or memory | [Performance](@/docs/performance.md) |
 
-Upgrading from an earlier release? The
-[changelog](https://github.com/hupe1980/aws-ssm-bridge/blob/main/CHANGELOG.md)
-carries a migration table — 0.5.0 moved or renamed most of the public API.
+## Do I need the AWS CLI plugin?
 
-For the item-by-item Rust API — every type, method and trait — see
-[docs.rs/aws-ssm-bridge](https://docs.rs/aws-ssm-bridge). These pages explain
-*why*; the API reference documents *what*.
+No. The Rust and Python clients open the data channel directly. For interactive
+CLI use, install the [official plugin](https://github.com/aws/session-manager-plugin)
+and run `aws ssm start-session`.
 
-## Is this the right library?
-
-It is, if you are writing an application that needs to open Session Manager
-sessions programmatically: a deployment tool, an SSH `ProxyCommand`, a database
-tunnel, an incident-response bot, a fleet-wide command runner.
-
-It is not, if you want a terminal command. Use `aws ssm start-session` and the
-official [`session-manager-plugin`](https://github.com/aws/session-manager-plugin)
-for that — this crate deliberately has no CLI.
-
-## The one thing to read first
-
-A session is either running or closed, and *every* way it can end resolves
-[`Session::closed()`](https://docs.rs/aws-ssm-bridge/latest/aws_ssm_bridge/session/struct.Session.html)
-and records a `CloseReason`. Build on that signal rather than polling, and the
-rest of the API follows naturally. [Architecture](@/docs/architecture.md#session-lifetime)
-explains why it is the load-bearing guarantee.
+[Browse the Rust API](https://docs.rs/aws-ssm-bridge) or [read the Python reference](@/docs/python.md).

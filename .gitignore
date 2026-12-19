@@ -54,3 +54,11 @@ site/public/
 fuzz/target/
 fuzz/corpus/
 fuzz/artifacts/
+
+# Local Spec Kit and ThreatSpec workspace for Codex
+/.specify/
+/.agents/skills/speckit-*/
+/specs/
+
+# Local upstream feedback drafts
+/FEEDBACK_*.md

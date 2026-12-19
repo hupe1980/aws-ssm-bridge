@@ -2,7 +2,7 @@
 //!
 //! SSM sessions die for boring reasons: a laptop lid closes, a NAT table
 //! expires, an agent restarts during patching. [`ReconnectingSession`] watches
-//! for that, starts a fresh session, and keeps your output stream and your
+//! for that, tries to resume the same session, and keeps your output stream and your
 //! handle valid across the gap.
 //!
 //! ```no_run
@@ -27,14 +27,13 @@
 //!
 //! # Resumed, or replaced
 //!
-//! A dropped connection is **resumed** where it can be: `ssm:ResumeSession`
-//! returns a new stream for the same session, so the remote process survives and
-//! the byte stream carries on — the sequence numbering continues rather than
-//! restarting, which is what makes it a continuation rather than a new channel
-//! wearing the old session's name.
+//! A successful `ssm:ResumeSession` opens a channel for the same session.
+//! The client carries its counters and delivery state into that channel.
+//! Check [readiness](ReconnectingSession::is_ready) separately. Applications
+//! must verify progress using their own data.
 //!
-//! A session that has *timed out* cannot be resumed. Then a new one is started,
-//! and that is a new process: shell state — the working directory, environment,
+//! A session that has *timed out* cannot be resumed. Replacement requires explicit opt-in,
+//! because that starts a new process: shell state — the working directory, environment,
 //! running foreground job, scrollback — is gone, along with anything printed
 //! while disconnected.
 //!
@@ -47,11 +46,11 @@
 
 use bytes::Bytes;
 use rand::Rng;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, RwLock};
-use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tokio::sync::{broadcast, watch, RwLock};
+
+use tracing::debug;
 
 use crate::channels::{OutputFanout, OutputStream};
 use crate::errors::{Error, Result};
@@ -61,7 +60,12 @@ use crate::shutdown::ShutdownSignal;
 /// How hard to try, and how long to wait between attempts.
 #[derive(Debug, Clone)]
 pub struct ReconnectConfig {
-    /// Consecutive failed attempts before giving up; `0` means keep trying.
+    /// Permit starting a new process after expiry or exhausted delivery.
+    /// Enabling this can run a command document a second time.
+    pub allow_replacement: bool,
+    /// Total budget for backoff and calls after one disconnect.
+    pub recovery_timeout: Duration,
+    /// Attempt limit per disconnect. Zero leaves only the time budget.
     pub max_attempts: u32,
     /// Delay before the first retry.
     pub initial_delay: Duration,
@@ -74,6 +78,8 @@ pub struct ReconnectConfig {
 impl Default for ReconnectConfig {
     fn default() -> Self {
         Self {
+            allow_replacement: false,
+            recovery_timeout: Duration::from_secs(120),
             max_attempts: 10,
             initial_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(60),
@@ -98,7 +104,7 @@ pub enum ReconnectEvent {
         /// How long the supervisor will wait first.
         delay: Duration,
     },
-    /// The **same** session was resumed, so the remote process is still there.
+    /// A channel for the **same** session is ready for input.
     ///
     /// `session_id` is unchanged from before the disconnect — that is what
     /// distinguishes this from [`Reconnected`](Self::Reconnected), where the id
@@ -109,7 +115,7 @@ pub enum ReconnectEvent {
         /// How many attempts it took.
         attempts: u32,
     },
-    /// A new session is open.
+    /// A new session is ready for input.
     Reconnected {
         /// ID of the new session — different from the old one.
         session_id: String,
@@ -125,14 +131,36 @@ pub enum ReconnectEvent {
     },
 }
 
+/// Latest supervisor observations, including events missed by late subscribers.
+#[derive(Clone, Debug)]
+pub struct RecoveryStatus {
+    /// Session identity at first connect.
+    pub original_id: String,
+    /// Identity of the most recently adopted session.
+    pub session_id: String,
+    /// One-based transport generation, including resumes.
+    pub generation: u64,
+    /// At least one output chunk has been observed in this generation.
+    /// Only the application can confirm the meaning of that output.
+    pub output_seen: bool,
+    /// A replacement or output pump failure interrupted continuity.
+    pub delivery_gap: bool,
+    /// Most recent lifecycle event, absent before the first disconnect.
+    pub last_event: Option<ReconnectEvent>,
+    /// Remote termination could not be confirmed.
+    pub cleanup_failed: bool,
+}
+
 struct Inner {
     manager: SessionManager,
     config: ReconnectConfig,
     current: RwLock<Option<Arc<Session>>>,
-    output: Arc<OutputFanout>,
+    output: OutputFanout,
+    initial_output: std::sync::Mutex<Option<OutputStream>>,
     events: broadcast::Sender<ReconnectEvent>,
     shutdown: ShutdownSignal,
-    generation: Mutex<u64>,
+    status: watch::Sender<RecoveryStatus>,
+    stopped: ShutdownSignal,
 }
 
 /// A session handle that outlives the sessions underneath it.
@@ -141,7 +169,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct ReconnectingSession {
     inner: Arc<Inner>,
-    supervisor: Arc<JoinHandle<()>>,
+    _guard: Arc<StopOnDrop>,
 }
 
 impl ReconnectingSession {
@@ -163,30 +191,38 @@ impl ReconnectingSession {
     ) -> Result<Self> {
         config.session.target = target.into();
 
+        let session = Arc::new(manager.start_session(config.session.clone()).await?);
         let (events, _) = broadcast::channel(64);
+        let (status, _) = watch::channel(RecoveryStatus {
+            original_id: session.id().to_owned(),
+            session_id: session.id().to_owned(),
+            generation: 1,
+            output_seen: false,
+            delivery_gap: false,
+            last_event: None,
+            cleanup_failed: false,
+        });
+        let output = OutputFanout::bounded(
+            crate::budget::Budget::new(config.session.buffer_bytes),
+            config.session.output_bytes,
+        );
+        let initial_output =
+            std::sync::Mutex::new(Some(output.subscribe(config.session.output_buffer)));
         let inner = Arc::new(Inner {
             manager,
             config,
-            current: RwLock::new(None),
-            output: Arc::new(OutputFanout::new()),
+            current: RwLock::new(Some(Arc::clone(&session))),
+            output,
+            initial_output,
             events,
+            status,
             shutdown: ShutdownSignal::new(),
-            generation: Mutex::new(0),
+            stopped: ShutdownSignal::new(),
         });
-
-        let session = Arc::new(
-            inner
-                .manager
-                .start_session(inner.config.session.clone())
-                .await?,
-        );
-        inner.adopt(session).await;
-
-        let supervisor = tokio::spawn(supervise(Arc::clone(&inner)));
-
+        tokio::spawn(supervise(Arc::clone(&inner), session));
         Ok(Self {
+            _guard: Arc::new(StopOnDrop(inner.shutdown.clone())),
             inner,
-            supervisor: Arc::new(supervisor),
         })
     }
 
@@ -203,14 +239,20 @@ impl ReconnectingSession {
         self.inner.current.read().await.clone()
     }
 
-    /// Subscribe to output.
-    ///
-    /// The stream spans reconnects: it does not end when a session dies, only
-    /// when the supervisor gives up or you [`terminate`](Self::terminate).
+    /// The first reader includes bounded output from opening. Later readers
+    /// start at registration. Streams span generations. Inspect `lagged()`
+    /// after draining and `status()` for replacement and recovery failures.
     pub fn output(&self) -> OutputStream {
         self.inner
-            .output
-            .subscribe(self.inner.config.session.output_buffer)
+            .initial_output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| {
+                self.inner
+                    .output
+                    .subscribe(self.inner.config.session.output_buffer)
+            })
     }
 
     /// Subscribe to reconnection events.
@@ -218,13 +260,20 @@ impl ReconnectingSession {
         self.inner.events.subscribe()
     }
 
-    /// How many times the underlying session has been replaced.
+    /// Watch the latest recovery status. Slow observers see the newest
+    /// snapshot and can compare generation numbers to detect missed changes.
+    pub fn subscribe_status(&self) -> watch::Receiver<RecoveryStatus> {
+        self.inner.status.subscribe()
+    }
+
+    /// Current transport generation. The first session has generation one.
     pub fn generation(&self) -> u64 {
-        *self
-            .inner
-            .generation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.inner.status.borrow().generation
+    }
+
+    /// Read the latest recovery state without depending on event delivery.
+    pub fn status(&self) -> RecoveryStatus {
+        self.inner.status.borrow().clone()
     }
 
     /// Whether a session is connected and ready right now.
@@ -232,262 +281,244 @@ impl ReconnectingSession {
         matches!(self.current().await, Some(s) if s.is_ready() && !s.is_closed())
     }
 
-    /// Send data on the current session, waiting through a reconnect if needed.
-    ///
-    /// Blocks for at most [`SessionConfig::ready_timeout`] while the supervisor
-    /// rebuilds a dropped session. Fails immediately once the supervisor has
-    /// given up or [`terminate`](Self::terminate) was called.
+    /// Wait through a same-session resume, but never retry a submitted write
+    /// or carry pending input into a replacement process.
     pub async fn send(&self, data: impl Into<Bytes>) -> Result<()> {
         let data = data.into();
-        let deadline = tokio::time::Instant::now() + self.inner.config.session.ready_timeout;
-
-        loop {
-            if let Some(session) = self.current().await {
-                if !session.is_closed() {
-                    match session.send(data.clone()).await {
-                        Ok(()) => return Ok(()),
-                        // The session died between the snapshot and the send.
-                        // Fall through and wait for its replacement.
-                        Err(Error::SessionClosed(_)) => {}
-                        Err(e) => return Err(e),
+        let mut status = self.inner.status.subscribe();
+        let id = status.borrow().session_id.clone();
+        let budget = self.inner.config.session.ready_timeout;
+        let send = async {
+            loop {
+                status.borrow_and_update();
+                if let Some(session) = self.current().await {
+                    if session.id() != id {
+                        return Err(Error::SessionClosed(
+                            "session replaced; input discarded".into(),
+                        ));
+                    }
+                    if !session.is_closed() {
+                        return session.send(data).await;
                     }
                 }
+                status
+                    .changed()
+                    .await
+                    .map_err(|_| Error::SessionClosed("supervisor stopped".into()))?;
             }
-
-            if self.inner.shutdown.is_shutdown() {
-                return Err(Error::SessionClosed(
-                    "the reconnecting session has stopped".into(),
-                ));
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Error::Timeout(self.inner.config.session.ready_timeout));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        tokio::select! {
+            biased;
+            () = self.inner.shutdown.cancelled() => Err(Error::SessionClosed("supervisor stopped".into())),
+            result = tokio::time::timeout(budget, send) => result.map_err(|_|Error::Timeout(budget))?,
         }
     }
 
-    /// Stop supervising and terminate the current session.
-    ///
-    /// After this the handle is inert: `send` fails and `output` ends.
+    /// Stop supervising and wait for remote cleanup.
     pub async fn terminate(&self) -> Result<()> {
         self.inner.shutdown.shutdown();
-        let session = self.inner.current.write().await.take();
-        let result = match session {
-            Some(session) => session.terminate().await,
-            None => Ok(()),
-        };
-        self.inner.output.close();
-        result
+        self.inner.stopped.cancelled().await;
+        if self.inner.status.borrow().cleanup_failed {
+            return Err(Error::transport("could not confirm remote termination"));
+        }
+        Ok(())
     }
 }
 
-impl Drop for ReconnectingSession {
+struct StopOnDrop(ShutdownSignal);
+
+impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        // Only the final handle tears things down; clones share the supervisor.
-        if Arc::strong_count(&self.supervisor) == 1 {
-            self.inner.shutdown.shutdown();
-            self.supervisor.abort();
-        }
+        self.0.shutdown();
     }
 }
 
 impl std::fmt::Debug for ReconnectingSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReconnectingSession")
-            .field("target", &self.target())
             .field("generation", &self.generation())
             .finish()
     }
 }
 
 impl Inner {
-    /// Install a session and start pumping its output into the durable fan-out.
-    async fn adopt(&self, session: Arc<Session>) {
-        *self.current.write().await = Some(Arc::clone(&session));
-        *self.generation.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        // The pump outlives one reconnect cycle, so it needs its own handle on
-        // the fan-out rather than borrowing from `Inner`.
-        tokio::spawn(pump_output(session, Arc::clone(&self.output)));
-    }
-
     fn emit(&self, event: ReconnectEvent) {
-        // A closed receiver set is normal: nobody is required to watch events.
+        self.status
+            .send_modify(|s| s.last_event = Some(event.clone()));
         let _ = self.events.send(event);
     }
-}
 
-/// Forward one session's output into the durable fan-out.
-async fn pump_output(session: Arc<Session>, output: Arc<OutputFanout>) {
-    use futures_util::StreamExt;
-
-    let mut stream = session.output();
-    while let Some(chunk) = stream.next().await {
-        output.send(chunk);
-    }
-    if stream.lagged() {
-        warn!("output consumer fell behind during a reconnecting session");
-    }
-}
-
-/// Watch the current session and rebuild it when it drops.
-async fn supervise(inner: Arc<Inner>) {
-    loop {
-        let session = {
-            let guard = inner.current.read().await;
-            match guard.as_ref() {
-                Some(session) => Arc::clone(session),
-                None => return,
-            }
-        };
-
-        tokio::select! {
-            biased;
-            () = inner.shutdown.cancelled() => return,
-            () = session.closed() => {}
+    async fn release(&self, session: &Session) {
+        if session.terminate().await.is_err() {
+            self.status.send_modify(|s| s.cleanup_failed = true);
         }
+    }
+}
 
+// One pump across all generations. Drain it before installing a successor.
+async fn supervise(inner: Arc<Inner>, mut session: Arc<Session>) {
+    let mut attempts: u32;
+    let failure = loop {
+        let mut output = session.output();
+        let mut first = true;
+        let mut exhausted = false;
+        while let Some(chunk) = tokio::select! {
+            biased;
+            () = inner.shutdown.cancelled() => None,
+            chunk = output.recv() => chunk,
+        } {
+            if first {
+                inner.status.send_modify(|s| s.output_seen = true);
+                first = false;
+            }
+            if !inner.output.send(chunk) {
+                exhausted = true;
+                break;
+            }
+        }
+        attempts = 0;
+        if inner.shutdown.is_shutdown() {
+            break None;
+        }
+        if exhausted || output.lagged() {
+            inner.status.send_modify(|s| s.delivery_gap = true);
+            break Some("recovery reader fell behind".to_owned());
+        }
         let reason = session
             .close_reason()
             .unwrap_or(CloseReason::Transport("connection lost".into()));
         inner.emit(ReconnectEvent::Disconnected {
             reason: reason.clone(),
         });
-
         if !reason.is_recoverable() {
-            info!(%reason, "session ended for a reason a reconnect cannot fix");
-            inner.emit(ReconnectEvent::GaveUp {
-                attempts: 0,
-                reason: reason.to_string(),
-            });
-            break;
+            break Some(reason.to_string());
         }
-
-        // Resuming needs both, and they only exist while the old session does.
-        // Not every recoverable close is worth resuming — see
-        // `CloseReason::is_resumable`.
-        let resume_from = reason
-            .is_resumable()
-            .then(|| (session.id().to_owned(), session.continuity()));
-
-        match reconnect(&inner, resume_from).await {
-            Ok(()) => continue,
-            Err(e) => {
-                inner.emit(ReconnectEvent::GaveUp {
-                    attempts: inner.config.max_attempts,
-                    reason: e.to_string(),
-                });
-                break;
+        let budget = inner.config.recovery_timeout;
+        let began = tokio::time::Instant::now();
+        let result = tokio::select! {
+            biased;
+            () = inner.shutdown.cancelled() => break None,
+            result = tokio::time::timeout(budget, recover(&inner, &session, &reason, &mut attempts)) =>
+                result.unwrap_or(Err(Error::Timeout(budget))),
+        };
+        let (next, resumed) = match result {
+            Ok(pair) => pair,
+            Err(error) => break Some(error.to_string()),
+        };
+        // Own the successor before waiting, so cancellation and timeout
+        // both reach the supervisor's final release path.
+        session = Arc::new(next);
+        let remaining = budget.saturating_sub(began.elapsed());
+        let ready = tokio::select! {
+            biased;
+            () = inner.shutdown.cancelled() => break None,
+            result = tokio::time::timeout(remaining, session.wait_ready()) =>
+                result.unwrap_or(Err(Error::Timeout(budget))),
+        };
+        if let Err(error) = ready {
+            break Some(error.to_string());
+        }
+        let session_id = session.id().to_owned();
+        let event = if resumed {
+            ReconnectEvent::Resumed {
+                session_id: session_id.clone(),
+                attempts,
             }
-        }
-    }
+        } else {
+            ReconnectEvent::Reconnected {
+                session_id: session_id.clone(),
+                attempts,
+            }
+        };
+        let mut current = inner.current.write().await;
+        *current = Some(Arc::clone(&session));
+        inner.status.send_modify(|s| {
+            s.generation += 1;
+            s.session_id = session_id;
+            s.delivery_gap |= !resumed;
+            s.output_seen = false;
+            s.last_event = Some(event.clone());
+        });
+        let _ = inner.events.send(event);
+    };
 
-    inner.output.close();
+    inner.shutdown.shutdown();
     *inner.current.write().await = None;
+    inner.output.close();
+    if let Some(reason) = failure {
+        inner.emit(ReconnectEvent::GaveUp { attempts, reason });
+    }
+    inner.release(&session).await;
+    inner.stopped.shutdown();
     debug!("reconnect supervisor finished");
 }
 
-/// Retry with exponential backoff and full jitter until a session opens.
-///
-/// `resume_from` is the dead session's id and stream state. Each attempt tries
-/// `ssm:ResumeSession` with it first, because that keeps the remote process —
-/// and the byte stream — alive. It is cleared as soon as the service says the
-/// session cannot be resumed, after which only a new session is possible.
-async fn reconnect(
-    inner: &Arc<Inner>,
-    mut resume_from: Option<(String, Arc<crate::connection::Continuity>)>,
-) -> Result<()> {
-    let mut attempt = 0u32;
-    let mut ceiling = inner.config.initial_delay;
-
-    loop {
-        attempt += 1;
-        if inner.config.max_attempts > 0 && attempt > inner.config.max_attempts {
-            return Err(Error::transport(format!(
-                "gave up reconnecting to {} after {} attempts",
-                inner.config.session.target, inner.config.max_attempts
-            )));
+async fn recover(
+    inner: &Inner,
+    session: &Session,
+    reason: &CloseReason,
+    attempts: &mut u32,
+) -> Result<(Session, bool)> {
+    let config = &inner.config;
+    let mut resume = reason.is_resumable();
+    if !resume {
+        if !config.allow_replacement {
+            return Err(Error::SessionClosed(
+                "delivery failed; replacement disabled".into(),
+            ));
         }
-
-        // Full jitter (AWS's own recommendation): sleeping a uniform sample from
-        // [0, ceiling] rather than the ceiling itself keeps a fleet of clients
-        // from retrying in lockstep after a shared outage.
+        inner.release(session).await;
+    }
+    let mut ceiling = config.initial_delay.min(config.max_delay);
+    while config.max_attempts == 0 || *attempts < config.max_attempts {
+        if config.recovery_timeout.is_zero() {
+            return Err(Error::Timeout(config.recovery_timeout));
+        }
+        *attempts = attempts.saturating_add(1);
         let delay = jitter(ceiling);
-        inner.emit(ReconnectEvent::Reconnecting { attempt, delay });
-        info!(attempt, ?delay, target = %inner.config.session.target, "reconnecting");
-
-        tokio::select! {
-            biased;
-            () = inner.shutdown.cancelled() => {
-                return Err(Error::SessionClosed("shutdown requested while reconnecting".into()));
-            }
-            _ = tokio::time::sleep(delay) => {}
-        }
-
-        // A resume keeps the shell; only fall back to a new one once the
-        // service has said this session is gone.
-        if let Some((session_id, continuity)) = resume_from.clone() {
+        inner.emit(ReconnectEvent::Reconnecting {
+            attempt: *attempts,
+            delay,
+        });
+        tokio::time::sleep(delay).await;
+        ceiling = ceiling.saturating_mul(2).min(config.max_delay);
+        if resume {
             match inner
                 .manager
-                .resume_session(&session_id, inner.config.session.clone(), continuity)
+                .resume_session(session.id(), config.session.clone(), session.continuity())
                 .await
             {
-                Ok(Some(session)) => {
-                    let session = Arc::new(session);
-                    inner.adopt(session).await;
-                    info!(%session_id, attempt, "resumed");
-                    inner.emit(ReconnectEvent::Resumed {
-                        session_id,
-                        attempts: attempt,
-                    });
-                    return Ok(());
+                Ok(Some(next)) => {
+                    // Handle snapshots from an earlier generation must no longer own
+                    // remote termination once the same id has been adopted.
+                    session.disarm_termination();
+                    return Ok((next, true));
+                }
+                Ok(None) if config.allow_replacement => {
+                    session.disarm_termination();
+                    resume = false;
                 }
                 Ok(None) => {
-                    // Timed out rather than disconnected: the remote process is
-                    // gone, so a fresh session is the only thing left.
-                    resume_from = None;
+                    session.disarm_termination();
+                    return Err(Error::SessionClosed(
+                        "session expired; replacement disabled".into(),
+                    ));
                 }
-                Err(e) if !e.is_retriable() => {
-                    warn!(error = %e, "resume failed permanently; starting a new session");
-                    resume_from = None;
-                }
-                Err(e) => {
-                    warn!(attempt, error = %e, "resume attempt failed");
-                    ceiling = (ceiling * 2).min(inner.config.max_delay);
-                    continue;
-                }
+                Err(e) if e.is_retriable() => continue,
+                Err(e) => return Err(e),
             }
         }
-
-        match inner
-            .manager
-            .start_session(inner.config.session.clone())
-            .await
-        {
-            Ok(session) => {
-                let session = Arc::new(session);
-                let session_id = session.id().to_owned();
-                inner.adopt(session).await;
-                info!(%session_id, attempt, "reconnected");
-                inner.emit(ReconnectEvent::Reconnected {
-                    session_id,
-                    attempts: attempt,
-                });
-                return Ok(());
-            }
-            Err(e) if !e.is_retriable() => {
-                warn!(error = %e, "reconnect failed permanently");
-                return Err(e);
-            }
-            Err(e) => {
-                warn!(attempt, error = %e, "reconnect attempt failed");
-                ceiling = (ceiling * 2).min(inner.config.max_delay);
-            }
+        match inner.manager.start_session(config.session.clone()).await {
+            Ok(next) => return Ok((next, false)),
+            Err(e) if e.is_retriable() => {}
+            Err(e) => return Err(e),
         }
     }
+    Err(Error::transport("recovery attempts exhausted"))
 }
 
 /// A uniform sample from `[0, ceiling]`.
-fn jitter(ceiling: Duration) -> Duration {
+pub(crate) fn jitter(ceiling: Duration) -> Duration {
     let millis = ceiling.as_millis().min(u128::from(u64::MAX)) as u64;
     if millis == 0 {
         return Duration::ZERO;

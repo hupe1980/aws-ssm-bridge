@@ -83,13 +83,17 @@ matrix:
 bench:
     cargo bench --features {{FEATURES}}
 
+# Offline mixed-load benchmark. Redirect stdout to save the JSON report.
+perf *ARGS:
+    python3 scripts/performance.py {{ARGS}}
+
 # Fuzz one parser until you stop it (needs nightly and cargo-fuzz).
 fuzz TARGET="fuzz_binary_protocol":
     cargo +nightly fuzz run {{TARGET}}
 
 # A short run of every fuzz target, as CI does.
 fuzz-smoke:
-    for t in fuzz_binary_protocol fuzz_handshake fuzz_acknowledge; do \
+    for t in fuzz_binary_protocol fuzz_handshake fuzz_acknowledge fuzz_smux; do \
         cargo +nightly fuzz run "$t" -- -max_total_time=60; \
     done
 
@@ -160,17 +164,11 @@ release-check: check matrix audit msrv
     # The lockfile must already satisfy the manifest — a release that silently
     # resolves new versions is not the thing that was tested.
     cargo check --locked --features {{FEATURES}}
-    cargo build --release --features {{FEATURES}}
-    cargo publish --dry-run --features {{FEATURES}}
-    @command -v cargo-semver-checks >/dev/null \
-        && cargo semver-checks check-release \
-        || echo "skipped: cargo-semver-checks not installed"
-    @command -v cargo-machete >/dev/null \
-        && cargo machete \
-        || echo "skipped: cargo-machete not installed"
-    @command -v maturin >/dev/null \
-        && maturin build --release \
-        || echo "skipped: maturin not installed"
+    cargo build --locked --release --features {{FEATURES}}
+    cargo publish --locked --dry-run --features {{FEATURES}}
+    @if command -v cargo-semver-checks >/dev/null; then cargo semver-checks check-release; fi
+    @if command -v cargo-machete >/dev/null; then cargo machete; fi
+    @if command -v maturin >/dev/null; then maturin build --locked --release; fi
 
 # ---------------------------------------------------------------------------
 # Documentation site

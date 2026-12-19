@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
 
 use crate::binary_protocol::{flags, ClientMessage, MessageType, PayloadType};
+use crate::budget::{Budget, Charge};
 use crate::errors::{Error, Result};
 
 /// Initial RTT estimate before any sample is available.
@@ -94,7 +95,7 @@ pub fn build_ack(received: &ClientMessage, is_sequential: bool) -> Result<Client
 /// Parse the JSON body of an `acknowledge` message.
 pub fn parse_ack(message: &ClientMessage) -> Result<AcknowledgeContent> {
     serde_json::from_slice(&message.payload)
-        .map_err(|e| Error::protocol(format!("malformed acknowledge payload: {e}")))
+        .map_err(|_| Error::protocol("malformed acknowledge payload"))
 }
 
 // ---------------------------------------------------------------------------
@@ -348,8 +349,14 @@ impl OutgoingBuffer {
 /// iteration makes the "what are we waiting for" question answerable in logs.
 #[derive(Debug)]
 pub struct IncomingBuffer {
-    messages: Mutex<BTreeMap<i64, ClientMessage>>,
+    messages: Mutex<BTreeMap<i64, BufferedMessage>>,
     capacity: usize,
+}
+
+#[derive(Debug)]
+struct BufferedMessage {
+    message: ClientMessage,
+    _charge: Option<Charge>,
 }
 
 impl IncomingBuffer {
@@ -361,24 +368,61 @@ impl IncomingBuffer {
         }
     }
 
-    /// Store an out-of-order message.
-    ///
-    /// Returns `false` when the buffer is full, in which case the caller must
-    /// **not** acknowledge the message — leaving it unacknowledged is what makes
-    /// the agent retransmit it once we have caught up.
+    /// Store a message or accept an identical retry. Refuse conflicting or full slots.
     #[must_use]
     pub fn insert(&self, message: ClientMessage) -> bool {
+        self.insert_inner(message, None).unwrap_or(false)
+    }
+
+    pub(crate) fn insert_charged(
+        &self,
+        message: &ClientMessage,
+        budget: &std::sync::Arc<Budget>,
+    ) -> Result<bool> {
+        self.insert_inner(message.clone(), Some(budget))
+    }
+
+    fn insert_inner(
+        &self,
+        mut message: ClientMessage,
+        budget: Option<&std::sync::Arc<Budget>>,
+    ) -> Result<bool> {
         let mut messages = self.lock();
-        if messages.len() >= self.capacity && !messages.contains_key(&message.sequence_number) {
-            return false;
+        if let Some(slot) = messages.get(&message.sequence_number) {
+            let old = &slot.message;
+            if old.payload_type != message.payload_type
+                || old.flags != message.flags
+                || old.message_type != message.message_type
+                || old.payload != message.payload
+            {
+                return Err(Error::Protocol("conflicting buffered sequence".into()));
+            }
+            return Ok(true);
         }
-        messages.insert(message.sequence_number, message);
-        true
+        if messages.len() >= self.capacity {
+            return Ok(false);
+        }
+        // Charge only the queue slot. Delivery has its own output reservation.
+        let charge = if let Some(budget) = budget {
+            let charge = budget.reserve(message.payload.len())?;
+            message.payload = bytes::Bytes::copy_from_slice(&message.payload);
+            Some(charge)
+        } else {
+            None
+        };
+        messages.insert(
+            message.sequence_number,
+            BufferedMessage {
+                message,
+                _charge: charge,
+            },
+        );
+        Ok(true)
     }
 
     /// Take the message with this sequence number, if it is buffered.
     pub fn take(&self, sequence: i64) -> Option<ClientMessage> {
-        self.lock().remove(&sequence)
+        self.lock().remove(&sequence).map(|slot| slot.message)
     }
 
     /// Number of buffered messages.
@@ -391,7 +435,7 @@ impl IncomingBuffer {
         self.len() == 0
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<i64, ClientMessage>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<i64, BufferedMessage>> {
         self.messages.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -566,12 +610,34 @@ mod tests {
     }
 
     #[test]
+    fn buffered_retries_only_charge_once() {
+        let buffer = IncomingBuffer::new(1);
+        let budget = Budget::new(7);
+        let first = message(3);
+        for _ in 0..100 {
+            assert!(buffer.insert_charged(&first, &budget).unwrap());
+        }
+        let mut conflict = first.clone();
+        conflict.payload = Bytes::from_static(b"changed");
+        assert!(matches!(
+            buffer.insert_charged(&conflict, &budget),
+            Err(Error::Protocol(_))
+        ));
+        assert!(!buffer.insert_charged(&message(4), &budget).unwrap());
+        assert_eq!(budget.stats().refused, 0);
+        assert_eq!(budget.stats().retained, 7);
+        let pending = buffer.take(3).unwrap();
+        assert_eq!(budget.stats().retained, 0);
+        assert_eq!(pending.payload, first.payload);
+    }
+
+    #[test]
     fn incoming_buffer_rejects_new_sequences_when_full() {
         let buffer = IncomingBuffer::new(2);
         assert!(buffer.insert(message(1)));
         assert!(buffer.insert(message(2)));
         assert!(!buffer.insert(message(3)), "must refuse when full");
-        // Replacing an already-buffered sequence stays within capacity.
+        // An identical retry needs no new slot.
         assert!(buffer.insert(message(2)));
     }
 }

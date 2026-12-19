@@ -4,9 +4,7 @@ description = "The aws-ssm-bridge threat model: credential handling, endpoint va
 weight = 4
 +++
 
-## Where the trust actually comes from
-
-Session Manager's security properties are AWS's, not this library's:
+## Trust boundaries
 
 - **Authentication** is SigV4 on `ssm:StartSession`, plus the short-lived token
   the API returns.
@@ -15,27 +13,15 @@ Session Manager's security properties are AWS's, not this library's:
 - **Confidentiality in transit** is TLS to the Message Gateway.
 - **Audit** is CloudTrail, plus optional S3/CloudWatch session logging.
 
-This crate's job is to not undermine any of that. The rest of this page is about
-the places where a client can, and what is done about them.
-
-
 ## Credential handling
 
-The `StartSession` token is the one secret this crate holds. It is a bearer
-credential for the data channel until the session ends.
+Treat the stream URL, token, command and remote output as sensitive.
+The client sends the session token in the open message and uses zeroizing
+buffers for token storage. Avoid recording WebSocket payloads or AWS SDK traces.
 
-| Protection | Detail |
-|:---|:---|
-| Never in a URL | The token goes in the data-channel open message, matching the reference plugin. A URL is recorded by proxies, connection traces and crash reports; a WebSocket payload is not |
-| Scrubbed from memory | Held in `Zeroizing` buffers from the API response through to the open message |
-| Never logged | Stream URLs are sanitised before they reach a log line, case-insensitively |
-| Not duplicated | The open-message struct has no `Clone` and no derived `Debug` |
-| Not the only credential | The WebSocket upgrade is additionally signed with SigV4 over `ssmmessages`, matching the reference plugin since 1.2.764.0 |
-
-Key material for session encryption gets the same treatment: `SessionCrypto`
-implements neither `Clone` nor a derived `Debug`, so a stray `dbg!` cannot print
-session keys into a log aggregator.
-
+Managed connections sign the upgrade with SigV4 over `ssmmessages`.
+Presigned URLs and broker attachments skip ambient signing. See
+[upgrade signing](@/docs/protocol.md#signing-the-upgrade).
 
 ## Endpoint validation
 
@@ -59,9 +45,9 @@ SDK-authenticated API response. It exists so that a tampered or replayed
 `StartSession` response cannot redirect the session token to a host of the
 attacker's choosing.
 
-`EndpointPolicy::AllowAny` disables it. That exists for pointing tests at a local
-mock gateway; using it on untrusted input removes the guard entirely.
-
+Production URLs require WSS on port 443 without user information or fragments.
+`EndpointPolicy::AllowAny` disables the origin check and ambient upgrade signing.
+It still sends the supplied token. Use synthetic credentials and local peers only.
 
 ## Message integrity
 
@@ -100,10 +86,11 @@ The important property is what happens when it *cannot* be done:
 > must not end up with an unencrypted one because a client was built without a
 > feature flag.
 
-This holds in all three cases: the `kms` feature is off, no KMS client is
-available (an attached session), or the KMS call itself fails. The error names
-the missing permission.
-
+Set `require_encryption` to reject a missing encryption action as well.
+A protected channel must finish challenge verification and negotiation before
+publishing user data. With the KMS feature, `Session::attach_with_kms` takes
+an explicit client. The broker retains responsibility for AWS termination.
+A resumed key retains its sending allowance of 2³² encryptions.
 
 ## Resource limits
 
@@ -114,16 +101,18 @@ A malfunctioning or hostile peer should not be able to exhaust the client.
 | Max message payload | 10 MiB | A declared length is checked *before* allocating |
 | Reorder buffer | 10 000 messages | Bounded; a full buffer stops acknowledging so the agent backs off |
 | Unacknowledged buffer | 10 000 messages | Bounded; a full buffer applies backpressure to the caller |
+| Queued data | 64 MiB per session | Shared by pending writes, retries, reordering, forwarding queues and output. Control messages have independent count limits. |
+| Reader bytes | 16 MiB | Slow subscribers are evicted. |
 | Output subscriber queue | 8192 messages | A subscriber that overflows is evicted, not the session |
 | Forwarded connections | 100, configurable | Excess connections are refused rather than queued |
 | Idle deadline | 120 s | A silent connection is closed rather than held open |
 
-There is deliberately **no inbound message rate limiter**. An earlier version had
-one, and it was actively harmful: dropping an inbound stream-data message without
-acknowledging it makes the agent retransmit it up to 3000 times, so a brief burst
-turned into a retransmit storm and a dead session. Bounded buffers give the same
-protection without breaking the protocol.
+These are queue budgets. Socket and TLS buffers, in-progress frames, allocation
+overhead, returned bytes, command capture and the reconnect wrapper have separate
+lifetimes. Do not treat the limits as a process memory ceiling.
 
+Bounded queues apply backpressure. Dropping unacknowledged stream data can
+trigger repeated retransmission.
 
 ## Memory safety
 
@@ -137,6 +126,7 @@ The parsers that touch network bytes are fuzzed:
 cargo fuzz run fuzz_binary_protocol   # the 120-byte header parser
 cargo fuzz run fuzz_handshake         # agent handshake JSON
 cargo fuzz run fuzz_acknowledge       # acknowledgement payloads
+cargo fuzz run fuzz_smux              # multiplexed stream frames
 ```
 
 The bar is: arbitrary bytes in, `Result` out, never a panic. A panic in a network
@@ -162,18 +152,18 @@ Stated plainly, because a security page that only lists wins is not useful.
   the gateway.
 
 
-## Deployment checklist
+## Deployment checks
 
-- [ ] Scope `ssm:StartSession` to specific targets and documents, not `*`.
-- [ ] Enable session logging to S3 or CloudWatch for an audit trail.
-- [ ] Turn on "Encrypt session data" in Session Manager preferences, and grant
+- Scope `ssm:StartSession` to specific targets and documents, not `*`.
+- Enable session logging to S3 or CloudWatch for an audit trail.
+- Turn on "Encrypt session data" in Session Manager preferences, and grant
       `kms:GenerateDataKey` to callers and `kms:Decrypt` to instance profiles.
-- [ ] Pass a `reason` when starting sessions — it lands in CloudTrail.
-- [ ] Use VPC endpoints so session traffic never leaves your VPC.
-- [ ] Bind port forwarders to `127.0.0.1`, never `0.0.0.0`, unless you mean to
+- Pass a `reason` when starting sessions — it lands in CloudTrail.
+- Use VPC endpoints so session traffic never leaves your VPC.
+- Bind port forwarders to `127.0.0.1`, never `0.0.0.0`, unless you mean to
       share the tunnel with your whole network.
-- [ ] Keep dependencies current: `cargo audit`, `cargo deny check`.
-- [ ] Alert on `ssm_sessions_ended_total` climbing without matching starts.
+- Keep dependencies current: `cargo audit`, `cargo deny check`.
+- Alert on `ssm_sessions_ended_total` climbing without matching starts.
 
 
 ## Reporting a vulnerability

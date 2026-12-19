@@ -37,6 +37,8 @@ fn manager_for(api: &MockSsmApi) -> SessionManager {
 fn reconnect_config() -> ReconnectConfig {
     ReconnectConfig {
         max_attempts: 5,
+        allow_replacement: true,
+        recovery_timeout: Duration::from_secs(5),
         initial_delay: Duration::from_millis(10),
         max_delay: Duration::from_millis(50),
         session: SessionConfig {
@@ -81,7 +83,7 @@ async fn a_dead_session_is_rebuilt_and_the_handle_survives() {
     // there is a whole idle timeout in which to subscribe before anything
     // happens. `DropConnection` would kill the channel before this test could
     // attach a receiver, and `events()` is a broadcast — it never replays.
-    // The Transport path is covered by `send_waits_through_a_reconnect`.
+    // The transport path is covered by the same-session resume test.
     let gateway = MockGateway::scripted(vec![Behaviour::GoSilent, Behaviour::Echo]).await;
     let api = MockSsmApi::with_resume(gateway.url(), Resumable::TimedOut).await;
 
@@ -147,6 +149,9 @@ async fn a_dead_session_is_rebuilt_and_the_handle_survives() {
         .expect("the durable output stream must not end at a reconnect");
     assert_eq!(&chunk[..], b"after-reconnect");
 
+    let status = session.status();
+    assert!(status.delivery_gap && status.output_seen);
+    assert_ne!(status.original_id, status.session_id);
     // Two data channels, two StartSession calls.
     assert_eq!(gateway.observed().await.connections, 2);
     assert_eq!(api.calls().await.started.len(), 2);
@@ -208,41 +213,32 @@ async fn a_non_recoverable_close_gives_up_without_an_attempt() {
     );
 }
 
-/// `send` waits through a reconnect instead of failing on the dead session.
-///
-/// A caller holding the durable handle should not have to know a reconnect is in
-/// flight; the alternative is making every caller write the retry themselves.
+/// A submitted command must never be resubmitted into another process.
 #[tokio::test]
-async fn send_waits_through_a_reconnect() {
-    // `Echo` presents a *fresh* data channel, counters and all, so the session
-    // behind it has to be a fresh one too — hence the timed-out resume.
-    let gateway = MockGateway::scripted(vec![Behaviour::DropConnection, Behaviour::Echo]).await;
+async fn expiry_is_terminal_by_default() {
+    assert!(!ReconnectConfig::default().allow_replacement);
+    let gateway = MockGateway::scripted(vec![Behaviour::EchoThenDrop, Behaviour::Echo]).await;
     let api = MockSsmApi::with_resume(gateway.url(), Resumable::TimedOut).await;
-
-    let session = ReconnectingSession::connect_with(
-        "i-0123456789abcdef0",
-        reconnect_config(),
-        manager_for(&api),
-    )
-    .await
-    .expect("the initial connect must succeed");
-
-    let mut output = session.output();
-
-    // Sent without waiting for the reconnect to be announced: the first session
-    // is already dead or dying, and this must still land on its replacement.
-    session
-        .send(&b"through-the-gap"[..])
+    let mut config = reconnect_config();
+    config.allow_replacement = false;
+    let session = ReconnectingSession::connect_with("i-test", config, manager_for(&api))
         .await
-        .expect("send must wait through the reconnect rather than fail");
-
-    let chunk = tokio::time::timeout(Duration::from_secs(10), output.next())
-        .await
-        .expect("the echo must arrive")
-        .expect("the stream must not end");
-    assert_eq!(&chunk[..], b"through-the-gap");
-
-    session.terminate().await.expect("terminate");
+        .unwrap();
+    let mut events = session.events();
+    session.send(&b"once"[..]).await.unwrap();
+    wait_for_event(&mut events, "stop", |e| {
+        matches!(e, ReconnectEvent::GaveUp { .. })
+    })
+    .await;
+    let status = session.status();
+    assert_eq!(status.generation, 1);
+    assert!(matches!(
+        status.last_event,
+        Some(ReconnectEvent::GaveUp { attempts: 1, .. })
+    ));
+    assert_eq!(api.calls().await.started.len(), 1);
+    assert!(session.send(&b"after"[..]).await.is_err());
+    session.terminate().await.unwrap();
 }
 
 /// Terminating releases the AWS-side session rather than leaving it to expire.
@@ -299,6 +295,7 @@ async fn a_disconnected_session_is_resumed_and_the_stream_continues() {
     let mut output = session.output();
     let mut events = session.events();
 
+    let stale = session.current().await.unwrap();
     // Gets echoed, and then the gateway drops the channel.
     session.send(&b"before"[..]).await.expect("send");
     let first = tokio::time::timeout(Duration::from_secs(5), output.next())
@@ -331,6 +328,8 @@ async fn a_disconnected_session_is_resumed_and_the_stream_continues() {
         "a resume must not start a second session"
     );
 
+    stale.terminate().await.unwrap();
+    assert!(api.calls().await.terminated.is_empty());
     // Only deliverable if the inbound counter carried over: the gateway numbers
     // this echo from where the dead channel stopped, not from zero.
     session
@@ -343,6 +342,10 @@ async fn a_disconnected_session_is_resumed_and_the_stream_continues() {
         .expect("the durable stream must not end");
     assert_eq!(&second[..], b"after");
 
+    let status = session.status();
+    assert!(status.output_seen && !status.delivery_gap);
+    assert_eq!(status.generation, 2);
+    assert_eq!(status.session_id, status.original_id);
     // And the outbound counter carried over: contiguous from zero across both
     // channels, with no restart in the middle.
     let sequences = gateway.observed().await.sequences;
@@ -398,4 +401,350 @@ async fn a_timed_out_session_falls_back_to_a_new_one() {
     assert_eq!(calls.started.len(), 2, "and then a new session is started");
 
     session.terminate().await.expect("terminate");
+}
+
+#[tokio::test]
+async fn forwarding_recovery_keeps_address_but_drops_old_sockets() {
+    use aws_ssm_bridge::{
+        documents::PortForwardingSession, port_forward::ForwardState, DocumentSpec,
+        PortForwardConfig, PortForwarder, ShutdownSignal,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    let gateway = MockGateway::scripted(vec![Behaviour::SmuxDrop, Behaviour::SmuxEcho]).await;
+    let api = MockSsmApi::start(gateway.url()).await;
+    let manager = manager_for(&api);
+    let mut config = reconnect_config();
+    config.session.document = Some(DocumentSpec::new(&PortForwardingSession::new(5432)));
+    let route = PortForwarder::bind(PortForwardConfig::default())
+        .await
+        .unwrap();
+    let addr = route.local_addr();
+    let mut state = route.subscribe();
+    let shutdown = ShutdownSignal::new();
+    let stop = shutdown.clone();
+    let task =
+        tokio::spawn(async move { route.forward_reconnecting(&manager, config, stop).await });
+    tokio::time::timeout(Duration::from_secs(8), async {
+        state
+            .wait_for(|s| *s == ForwardState::Accepting)
+            .await
+            .unwrap();
+        let mut old = Vec::new();
+        for _ in 0..8 {
+            old.push(TcpStream::connect(addr).await.unwrap());
+        }
+        old[0].write_all(b"old").await.unwrap();
+        let mut buf = [0; 3];
+        for mut client in old {
+            assert!(matches!(client.read(&mut buf).await, Ok(0) | Err(_)));
+        }
+        state
+            .wait_for(|s| *s == ForwardState::Accepting)
+            .await
+            .unwrap();
+        let mut new = Vec::new();
+        for i in 0..8u8 {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            socket.write_all(&[b'n', i, b'\n']).await.unwrap();
+            new.push(socket);
+        }
+        for (i, mut socket) in (0..8u8).zip(new) {
+            socket.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, [b'n', i, b'\n']);
+        }
+        shutdown.shutdown();
+        task.await.unwrap().unwrap();
+        assert_eq!(*state.borrow(), ForwardState::Stopped);
+        TcpListener::bind(addr).await.unwrap();
+        let calls = api.calls().await;
+        assert_eq!(calls.started.len(), 2);
+        assert!(calls.resumed.is_empty());
+        assert_eq!(calls.terminated, calls.started);
+    })
+    .await
+    .expect("route failed to recover or shut down");
+}
+
+#[tokio::test]
+async fn zero_recovery_budget_stops_during_backoff() {
+    let gateway = MockGateway::scripted(vec![Behaviour::EchoThenDrop]).await;
+    let api = MockSsmApi::start(gateway.url()).await;
+    let mut config = reconnect_config();
+    config.recovery_timeout = Duration::ZERO;
+    config.initial_delay = Duration::from_secs(5);
+    config.max_delay = config.initial_delay;
+    let session = ReconnectingSession::connect_with("i-test", config, manager_for(&api))
+        .await
+        .unwrap();
+    let mut events = session.events();
+    session.send(&b"once"[..]).await.unwrap();
+    wait_for_event(&mut events, "stop", |e| {
+        matches!(e, ReconnectEvent::GaveUp { .. })
+    })
+    .await;
+    session.terminate().await.unwrap();
+    let calls = api.calls().await;
+    assert_eq!(calls.started.len(), 1);
+    assert!(calls.resumed.is_empty());
+}
+
+#[tokio::test]
+async fn denied_resume_never_spawns_a_new_process() {
+    let gateway = MockGateway::scripted(vec![Behaviour::EchoThenDrop]).await;
+    let api = MockSsmApi::with_resume(gateway.url(), Resumable::Denied).await;
+    let session =
+        ReconnectingSession::connect_with("i-test", reconnect_config(), manager_for(&api))
+            .await
+            .unwrap();
+    let mut events = session.events();
+    session.send(&b"once"[..]).await.unwrap();
+    let stopped = wait_for_event(&mut events, "stop", |e| {
+        matches!(e, ReconnectEvent::GaveUp { .. })
+    })
+    .await;
+    assert!(matches!(
+        stopped,
+        ReconnectEvent::GaveUp { attempts: 1, .. }
+    ));
+    session.terminate().await.unwrap();
+    let calls = api.calls().await;
+    assert_eq!(calls.started.len(), 1);
+    assert_eq!(calls.resumed, calls.started);
+    assert_eq!(calls.terminated, calls.started);
+}
+
+#[tokio::test]
+async fn recovery_rejects_queued_work_and_can_stop_before_ready() {
+    use aws_ssm_bridge::{
+        documents::PortForwardingSession, port_forward::ForwardState, DocumentSpec,
+        PortForwardConfig, PortForwarder, ShutdownSignal,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    let gateway =
+        MockGateway::scripted(vec![Behaviour::SmuxDrop, Behaviour::WaitForDisconnect]).await;
+    let api = MockSsmApi::start(gateway.url()).await;
+    let manager = manager_for(&api);
+    let mut config = reconnect_config();
+    config.session.document = Some(DocumentSpec::new(&PortForwardingSession::new(5432)));
+    config.session.idle_timeout = Duration::from_secs(10);
+    let route = PortForwarder::bind(PortForwardConfig::default())
+        .await
+        .unwrap();
+    let addr = route.local_addr();
+    let mut state = route.subscribe();
+    let shutdown = ShutdownSignal::new();
+    let stop = shutdown.clone();
+    let task =
+        tokio::spawn(async move { route.forward_reconnecting(&manager, config, stop).await });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        state
+            .wait_for(|s| *s == ForwardState::Accepting)
+            .await
+            .unwrap();
+        let mut old = TcpStream::connect(addr).await.unwrap();
+        old.write_all(b"old").await.unwrap();
+        state
+            .wait_for(|s| *s == ForwardState::Recovering)
+            .await
+            .unwrap();
+        while gateway.observed().await.connections < 2 {
+            tokio::task::yield_now().await;
+        }
+        let mut refused = TcpStream::connect(addr).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(1), refused.read_u8())
+            .await
+            .unwrap();
+        assert!(closed.is_err());
+        shutdown.shutdown();
+        task.await.unwrap().unwrap();
+        assert_eq!(*state.borrow(), ForwardState::Stopped);
+        TcpListener::bind(addr).await.unwrap();
+        let calls = api.calls().await;
+        assert_eq!(calls.started.len(), 2);
+        assert_eq!(calls.terminated, calls.started);
+    })
+    .await
+    .expect("route failed to refuse a socket or release sessions");
+}
+
+#[tokio::test]
+async fn refused_resume_destination_is_never_contacted() {
+    let gateway = MockGateway::scripted(vec![Behaviour::EchoThenDrop]).await;
+    let api = MockSsmApi::with_resume(gateway.url(), Resumable::RefusedUrl).await;
+    let session =
+        ReconnectingSession::connect_with("i-test", reconnect_config(), manager_for(&api))
+            .await
+            .unwrap();
+    let mut events = session.events();
+    session.send(&b"once"[..]).await.unwrap();
+    let stopped = wait_for_event(&mut events, "stop", |e| {
+        matches!(e, ReconnectEvent::GaveUp { .. })
+    })
+    .await;
+    assert!(matches!(
+        stopped,
+        ReconnectEvent::GaveUp { attempts: 1, .. }
+    ));
+    assert!(!format!("{stopped:?}").contains("SECRET"));
+    assert_eq!(gateway.observed().await.connections, 1);
+    session.terminate().await.unwrap();
+    let calls = api.calls().await;
+    assert_eq!(calls.started.len(), 1);
+    assert_eq!(calls.resumed, calls.started);
+    assert_eq!(calls.terminated, calls.started);
+}
+
+#[tokio::test]
+async fn denied_replacement_stops_forwarding() {
+    use aws_ssm_bridge::{
+        documents::PortForwardingSession, port_forward::ForwardState, DocumentSpec,
+        PortForwardConfig, PortForwarder, ShutdownSignal,
+    };
+    use tokio::{
+        io::AsyncWriteExt,
+        net::{TcpListener, TcpStream},
+    };
+    let gateway =
+        MockGateway::scripted(vec![Behaviour::SmuxDrop, Behaviour::WaitForDisconnect]).await;
+    let api = MockSsmApi::with_resume(gateway.url(), Resumable::DenyReplacement).await;
+    let manager = manager_for(&api);
+    let mut config = reconnect_config();
+    config.session.document = Some(DocumentSpec::new(&PortForwardingSession::new(5432)));
+    config.session.idle_timeout = Duration::from_secs(10);
+    let route = PortForwarder::bind(PortForwardConfig::default())
+        .await
+        .unwrap();
+    let addr = route.local_addr();
+    let mut state = route.subscribe();
+    let shutdown = ShutdownSignal::new();
+    let stop = shutdown.clone();
+    let task =
+        tokio::spawn(async move { route.forward_reconnecting(&manager, config, stop).await });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        state
+            .wait_for(|s| *s == ForwardState::Accepting)
+            .await
+            .unwrap();
+        let mut old = TcpStream::connect(addr).await.unwrap();
+        old.write_all(b"old").await.unwrap();
+
+        let error = task.await.unwrap().unwrap_err().to_string();
+        assert!(
+            error.contains("StartSession") && error.contains("check IAM"),
+            "{error}"
+        );
+        assert!(!error.contains("CANARY"));
+        assert_eq!(*state.borrow(), ForwardState::Stopped);
+        TcpListener::bind(addr).await.unwrap();
+        let calls = api.calls().await;
+        assert_eq!(calls.started.len(), 1);
+        assert_eq!(calls.terminated, calls.started);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn first_recovery_reader_gets_early_banner_exactly_once() {
+    let gateway = MockGateway::start(Behaviour::LegacyNoHandshake).await;
+    let api = MockSsmApi::start(gateway.url()).await;
+    let session =
+        ReconnectingSession::connect_with("i-test", reconnect_config(), manager_for(&api))
+            .await
+            .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !session.status().output_seen {
+            tokio::task::yield_now().await;
+        }
+        let mut first = session.output();
+        let mut second = session.output();
+        assert_eq!(first.recv().await.unwrap(), &b"legacy-shell$ "[..]);
+        session.send(&b"next"[..]).await.unwrap();
+        assert_eq!(first.recv().await.unwrap(), &b"next"[..]);
+        assert_eq!(second.recv().await.unwrap(), &b"next"[..]);
+        session.terminate().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stalled_resume_never_publishes_a_ready_generation() {
+    let gateway =
+        MockGateway::scripted(vec![Behaviour::EchoThenDrop, Behaviour::WaitForDisconnect]).await;
+    let api = MockSsmApi::start(gateway.url()).await;
+    let mut config = reconnect_config();
+    config.recovery_timeout = Duration::from_millis(400);
+    let session = ReconnectingSession::connect_with("i-test", config, manager_for(&api))
+        .await
+        .unwrap();
+    let mut events = session.events();
+    session.send(&b"once"[..]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match events.recv().await.unwrap() {
+                ReconnectEvent::Resumed { .. } | ReconnectEvent::Reconnected { .. } => {
+                    panic!("unusable session announced")
+                }
+                ReconnectEvent::GaveUp { .. } => break,
+                _ => {}
+            }
+        }
+        session.terminate().await.unwrap();
+        while api.calls().await.terminated.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(session.generation(), 1);
+    let calls = api.calls().await;
+    assert_eq!(calls.started.len(), 1);
+    assert_eq!(calls.started, calls.terminated);
+    assert_eq!(calls.started, calls.resumed);
+}
+
+#[tokio::test]
+async fn stopping_during_first_route_setup_releases_before_rebind() {
+    use aws_ssm_bridge::{
+        documents::PortForwardingSession, DocumentSpec, ForwardState, PortForwardConfig,
+        PortForwarder, ShutdownSignal,
+    };
+    let gateway = MockGateway::start(Behaviour::WaitForDisconnect).await;
+    let api = MockSsmApi::start(gateway.url()).await;
+    let manager = manager_for(&api);
+    let mut config = reconnect_config();
+    config.session.document = Some(DocumentSpec::new(&PortForwardingSession::new(5432)));
+    let route = PortForwarder::bind(PortForwardConfig::default())
+        .await
+        .unwrap();
+    let addr = route.local_addr();
+    let state = route.subscribe();
+    let shutdown = ShutdownSignal::new();
+    let stop = shutdown.clone();
+    let task =
+        tokio::spawn(async move { route.forward_reconnecting(&manager, config, stop).await });
+    gateway
+        .wait_for(Duration::from_secs(3), "initial open", |o| {
+            o.open_message.is_some()
+        })
+        .await;
+    assert_eq!(*state.borrow(), ForwardState::Starting);
+    shutdown.shutdown();
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(*state.borrow(), ForwardState::Stopped);
+    let _listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let calls = api.calls().await;
+    assert_eq!(calls.started.len(), 1);
+    assert_eq!(calls.terminated, calls.started);
 }

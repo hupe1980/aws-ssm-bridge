@@ -123,6 +123,8 @@ pub enum NegotiatedSessionType {
     StandardStream,
     /// A specific command run interactively.
     InteractiveCommands,
+    /// A command run without a terminal.
+    NonInteractiveCommands,
     /// Port forwarding.
     Port,
 }
@@ -132,6 +134,7 @@ impl NegotiatedSessionType {
         Some(match raw {
             "Standard_Stream" => NegotiatedSessionType::StandardStream,
             "InteractiveCommands" => NegotiatedSessionType::InteractiveCommands,
+            "NonInteractiveCommands" => NegotiatedSessionType::NonInteractiveCommands,
             "Port" => NegotiatedSessionType::Port,
             _ => return None,
         })
@@ -393,7 +396,6 @@ impl HandshakeHandler {
         }
 
         info!(
-            agent_version = %request.agent_version,
             actions = request.requested_client_actions.len(),
             "processing agent handshake request"
         );
@@ -469,21 +471,22 @@ impl HandshakeHandler {
     fn handle_session_type(&mut self, action: &RequestedClientAction) -> ProcessedClientAction {
         match serde_json::from_value::<SessionTypeRequest>(action.action_parameters.clone()) {
             Ok(request) => {
-                let negotiated = NegotiatedSessionType::parse(&request.session_type)
-                    .unwrap_or_else(|| {
-                        warn!(
-                            session_type = %request.session_type,
-                            "agent negotiated an unrecognised session type; assuming a shell"
-                        );
-                        NegotiatedSessionType::StandardStream
-                    });
+                let Some(negotiated) = NegotiatedSessionType::parse(&request.session_type) else {
+                    return failure(
+                        ActionType::SessionType,
+                        "unsupported agent session type".into(),
+                    );
+                };
+                if self.session_type.is_some() {
+                    return failure(ActionType::SessionType, "duplicate session type".into());
+                }
                 debug!(?negotiated, "session type negotiated");
                 self.session_type = Some(negotiated);
                 success(ActionType::SessionType, None)
             }
-            Err(e) => failure(
+            Err(_) => failure(
                 ActionType::SessionType,
-                format!("could not parse SessionType parameters: {e}"),
+                "could not parse SessionType parameters".into(),
             ),
         }
     }
@@ -505,15 +508,15 @@ impl HandshakeHandler {
         let request: KmsEncryptionRequest =
             match serde_json::from_value(action.action_parameters.clone()) {
                 Ok(r) => r,
-                Err(e) => {
+                Err(_) => {
                     return failure(
                         ActionType::KmsEncryption,
-                        format!("could not parse KMSEncryption parameters: {e}"),
+                        "could not parse KMSEncryption parameters".into(),
                     )
                 }
             };
 
-        info!(kms_key_id = %request.kms_key_id, "negotiating session encryption key");
+        info!("negotiating session encryption key");
         match crate::crypto::SessionCrypto::negotiate(
             &kms.client,
             &request.kms_key_id,
@@ -533,12 +536,7 @@ impl HandshakeHandler {
             }
             Err(e) => failure(
                 ActionType::KmsEncryption,
-                format!(
-                    "kms:GenerateDataKey failed for key {}: {e}. The caller needs \
-                     kms:GenerateDataKey on this key, and the target's instance profile \
-                     needs kms:Decrypt.",
-                    request.kms_key_id
-                ),
+                format!("kms:GenerateDataKey failed: {e}. Check the caller grant and target kms:Decrypt permission."),
             ),
         }
     }
@@ -578,7 +576,7 @@ fn success(action_type: ActionType, result: Option<serde_json::Value>) -> Proces
 }
 
 fn failure(action_type: ActionType, message: String) -> ProcessedClientAction {
-    warn!(?action_type, %message, "handshake action failed");
+    warn!(?action_type, "handshake action failed");
     ProcessedClientAction {
         action_type,
         action_status: ActionStatus::Failed,
@@ -654,16 +652,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_session_type_falls_back_to_shell() {
+    async fn unknown_session_type_is_rejected() {
         let mut handler = HandshakeHandler::new();
         handler
             .on_request(session_type_request("Telepathy"))
             .await
             .unwrap();
-        assert_eq!(
-            handler.session_type(),
-            Some(NegotiatedSessionType::StandardStream)
-        );
+        assert_eq!(handler.state(), HandshakeState::Failed);
+        assert_eq!(handler.session_type(), None);
     }
 
     #[tokio::test]

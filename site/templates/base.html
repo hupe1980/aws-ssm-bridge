@@ -1,8 +1,3 @@
-{#- Per-page SEO fields.
-
-    Every page carries its own title and description. Duplicated metadata is the
-    most common reason docs pages get collapsed together in search results, so
-    the site description is only ever a fallback for a page that forgot one. -#}
 {%- if page and page.title -%}
   {%- set node_title = page.title -%}
   {%- set node_desc = page.description | default(value=config.description) -%}
@@ -17,12 +12,9 @@
   {%- set node_url = config.base_url ~ "/" -%}
 {%- endif -%}
 
-{#- The landing page owns the bare site name; every other page reads
-    "Page · aws-ssm-bridge", which keeps the distinguishing words inside the
-    ~60 characters a results list actually shows. -#}
 {%- set is_home = node_url == config.base_url ~ "/" -%}
 {%- if is_home -%}
-  {%- set head_title = config.title ~ " — AWS Session Manager as a Rust library" -%}
+  {%- set head_title = "AWS SSM Session Manager for Rust and Python · " ~ config.title -%}
   {%- set og_type = "website" -%}
 {%- else -%}
   {%- set head_title = node_title ~ " · " ~ config.title -%}
@@ -98,7 +90,7 @@
       "url": "{{ config.base_url }}/"
     },
     {
-      "@type": "TechArticle",
+      "@type": "{% if is_home %}WebPage{% else %}TechArticle{% endif %}",
       "headline": {{ node_title | json_encode | safe }},
       "description": {{ node_desc | json_encode | safe }},
       "url": "{{ node_url }}",

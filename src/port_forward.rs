@@ -42,13 +42,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::documents::SessionType;
 use crate::errors::{Error, Result};
 use crate::mux::{SmuxConfig, SmuxSession};
-use crate::session::Session;
+use crate::reconnect::{jitter, ReconnectConfig};
+use crate::session::{Session, SessionManager};
 use crate::shutdown::ShutdownSignal;
 
 /// How a [`PortForwarder`] listens and how much it will accept.
@@ -84,6 +86,19 @@ impl Default for PortForwardConfig {
     }
 }
 
+/// Local listener state. Accepting does not prove remote reachability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardState {
+    /// Waiting for the first session.
+    Starting,
+    /// New connections can open streams.
+    Accepting,
+    /// Rejecting connections until a fresh session is ready.
+    Recovering,
+    /// No more connections will be accepted.
+    Stopped,
+}
+
 /// A bound local port, ready to forward connections.
 ///
 /// [`bind`](Self::bind) claims the port and [`forward`](Self::forward) consumes
@@ -95,6 +110,7 @@ impl Default for PortForwardConfig {
 pub struct PortForwarder {
     config: PortForwardConfig,
     listener: TcpListener,
+    state: watch::Sender<ForwardState>,
     local_addr: SocketAddr,
 }
 
@@ -102,12 +118,16 @@ impl PortForwarder {
     /// Bind the local port.
     #[instrument(skip(config), fields(local_addr = %config.local_addr))]
     pub async fn bind(config: PortForwardConfig) -> Result<Self> {
+        if config.max_connections == 0 || config.max_connections > Semaphore::MAX_PERMITS {
+            return Err(Error::Config("invalid forwarding connection limit".into()));
+        }
         let listener = TcpListener::bind(config.local_addr).await?;
         let local_addr = listener.local_addr()?;
         info!(%local_addr, "port forwarder listening");
         Ok(Self {
             config,
             listener,
+            state: watch::channel(ForwardState::Starting).0,
             local_addr,
         })
     }
@@ -139,26 +159,170 @@ impl PortForwarder {
             ));
         }
 
-        let Self {
-            config, listener, ..
-        } = self;
-
-        // The agent will not accept smux frames until the handshake finishes.
         tokio::select! {
             biased;
-            () = shutdown.cancelled() => {
-                debug!("shutdown requested before the session was ready");
-                return Ok(());
-            }
+            () = shutdown.cancelled() => return Ok(()),
             result = session.wait_ready() => result?,
         }
+        let result = self.accept_connections(session.clone(), &shutdown).await;
+        if session.is_closed() {
+            shutdown.shutdown();
+        }
+        result
+    }
 
+    /// Observe the latest route state across generations.
+    pub fn subscribe(&self) -> watch::Receiver<ForwardState> {
+        self.state.subscribe()
+    }
+
+    /// Keep the bound address through a transport failure. Existing sockets
+    /// close immediately. A fresh session receives only new connections.
+    ///
+    /// Set the target and forwarding document in `config.session` and opt into
+    /// replacement. This operation owns all sessions it creates. A failed
+    /// retirement stops the route and is reported to the caller.
+    pub async fn forward_reconnecting(
+        self,
+        manager: &SessionManager,
+        config: ReconnectConfig,
+        shutdown: ShutdownSignal,
+    ) -> Result<()> {
+        if config.session.session_type() != SessionType::Port || !config.allow_replacement {
+            return Err(Error::Config(
+                "forwarding recovery requires a port document and allow_replacement".into(),
+            ));
+        }
+        let mut attempt = 0u32;
+        let mut ceiling = config.initial_delay.min(config.max_delay);
+        let mut start = tokio::time::Instant::now();
+        loop {
+            let recovering = *self.state.borrow() == ForwardState::Recovering;
+            if recovering {
+                if config.max_attempts > 0 && attempt >= config.max_attempts {
+                    return Err(Error::transport("forwarding recovery attempts exhausted"));
+                }
+                attempt = attempt.saturating_add(1);
+            }
+            let open = async {
+                if recovering {
+                    tokio::time::sleep(jitter(ceiling)).await;
+                }
+                manager.start_session(config.session.clone()).await
+            };
+            let session = match self
+                .wait_for_route(open, start, config.recovery_timeout, &shutdown)
+                .await
+            {
+                Err(_) if shutdown.is_shutdown() => return Ok(()),
+                Err(e)
+                    if recovering
+                        && e.is_retriable()
+                        && start.elapsed() < config.recovery_timeout =>
+                {
+                    ceiling = ceiling.saturating_mul(2).min(config.max_delay);
+                    continue;
+                }
+                other => Arc::new(other?),
+            };
+            let ready = self
+                .wait_for_route(
+                    session.wait_ready(),
+                    start,
+                    config.recovery_timeout,
+                    &shutdown,
+                )
+                .await;
+            let result = match ready {
+                Ok(()) => {
+                    let result = self.accept_connections(session.clone(), &shutdown).await;
+                    attempt = 0;
+                    ceiling = config.initial_delay.min(config.max_delay);
+                    start = tokio::time::Instant::now();
+                    result
+                }
+                Err(e) => Err(e),
+            };
+            let lost = session.close_reason().is_some_and(|r| r.is_recoverable());
+            if lost && !shutdown.is_shutdown() {
+                self.state.send_replace(ForwardState::Recovering);
+            } else {
+                self.state.send_replace(ForwardState::Stopped);
+            }
+            // Do not queue sockets while retiring an old channel.
+            let release = session.terminate();
+            tokio::pin!(release);
+            loop {
+                tokio::select! {
+                    biased;
+                    cleanup = &mut release => {
+                        if let Err(cleanup) = cleanup {
+                            return Err(match result {
+                                Ok(()) => cleanup,
+                                Err(primary) => Error::Cleanup {
+                                    primary: Box::new(primary), cleanup: Box::new(cleanup),
+                                },
+                            });
+                        }
+                        break;
+                    }
+                    accepted = self.listener.accept() => {
+                        if let Err(error) = accepted {
+                            release.await?;
+                            return Err(Error::Io(error));
+                        }
+                    }
+                }
+            }
+            if shutdown.is_shutdown() {
+                return Ok(());
+            }
+            if !lost {
+                return result;
+            }
+        }
+    }
+
+    // Refuse clients during opening and recovery rather than forwarding stale
+    // writes to the next session. A single budget includes both setup phases.
+    async fn wait_for_route<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T>>,
+        start: tokio::time::Instant,
+        budget: std::time::Duration,
+        shutdown: &ShutdownSignal,
+    ) -> Result<T> {
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(Error::Timeout(budget));
+        }
+        let wait = tokio::time::timeout(remaining, operation);
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return Err(Error::SessionClosed("route stopped".into())),
+                result = &mut wait => return result.unwrap_or(Err(Error::Timeout(budget))),
+                accepted = self.listener.accept() => drop(accepted?),
+            }
+        }
+    }
+
+    async fn accept_connections(
+        &self,
+        session: Arc<Session>,
+        shutdown: &ShutdownSignal,
+    ) -> Result<()> {
+        let config = &self.config;
+        let listener = &self.listener;
+        let mut connections = JoinSet::new();
         let mux = Arc::new(SmuxSession::new(
             Arc::clone(&session),
             SmuxConfig {
                 keepalive: config.keepalive,
             },
         ));
+        self.state.send_replace(ForwardState::Accepting);
         let permits = Arc::new(Semaphore::new(config.max_connections));
         info!(
             max_connections = config.max_connections,
@@ -178,12 +342,15 @@ impl PortForwarder {
                 // restart, an idle timeout. Without this arm the listener would
                 // keep accepting connections into a tunnel that no longer exists.
                 () = session.closed() => {
-                    let reason = session.close_reason();
-                    info!(?reason, "session ended; stopping the port forwarder");
-                    shutdown.shutdown();
+                    info!("session ended; closing forwarded connections");
                     return Ok(());
                 }
 
+                () = mux.closed() => {
+                    if session.is_closed() { return Ok(()); }
+                    return Err(Error::protocol("multiplexer closed unexpectedly"));
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
                 accepted = listener.accept() => {
                     let (stream, peer) = match accepted {
                         Ok(pair) => pair,
@@ -213,7 +380,7 @@ impl PortForwarder {
                     debug!(%peer, "accepted");
                     let mux = Arc::clone(&mux);
                     let shutdown = shutdown.clone();
-                    tokio::spawn(async move {
+                    connections.spawn(async move {
                         let _permit = permit;
                         if let Err(e) = forward_connection(stream, mux, shutdown).await {
                             warn!(%peer, error = %e, "forwarded connection failed");
@@ -222,6 +389,12 @@ impl PortForwarder {
                 }
             }
         }
+    }
+}
+
+impl Drop for PortForwarder {
+    fn drop(&mut self) {
+        self.state.send_replace(ForwardState::Stopped);
     }
 }
 

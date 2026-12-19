@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the version stays below `1.0.0`, a minor bump may contain breaking changes.
 
+## [0.7.0] — 2026-12-19
+
+### Breaking changes
+
+- Python `run_command` returns a `CommandResult`. Check `success` before decoding `output`.
+- Recovery defaults to resuming the original session. Set `allow_replacement` only if a fresh process is safe.
+- Pool shutdown reports cleanup errors. Use `pool.shutdown().await?` and handle failed releases.
+- Production connections enforce endpoint, signing and session type checks. Use `attach_with_kms` for brokered sessions that require encryption.
+
+### Added
+
+- Rust and Python command capture with explicit document selection, a deadline, byte limit, exit status and cleanup result.
+- Recovery status subscriptions, stable listeners across tunnel replacement, shared fleet start pacing and explicit pool reaping.
+- Session byte accounting, slow-reader isolation and local performance comparisons.
+
+### Fixed
+
+- Read the SSM agent’s `EXIT_CODE: N` status frame. Reject conflicting statuses, sequence gaps and abnormal closes.
+- Preserve early output and release ownership across disconnects. Count buffered retransmissions once.
+
 ## [0.6.0] — 2026-09-19
 
 ### Added
@@ -244,5 +264,6 @@ Released before this changelog was kept. See the
 [commit history](https://github.com/hupe1980/aws-ssm-bridge/commits/main) and the
 [release tags](https://github.com/hupe1980/aws-ssm-bridge/releases).
 
+[0.7.0]: https://github.com/hupe1980/aws-ssm-bridge/releases/tag/v0.7.0
 [0.6.0]: https://github.com/hupe1980/aws-ssm-bridge/releases/tag/v0.6.0
 [0.5.0]: https://github.com/hupe1980/aws-ssm-bridge/releases/tag/v0.5.0

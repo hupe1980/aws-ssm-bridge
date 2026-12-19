@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use aws_ssm_bridge::{PoolConfig, SessionPool};
+use aws_ssm_bridge::{pool::StartPacer, PoolConfig, SessionPool};
 use futures_util::StreamExt;
 
 #[tokio::main]
@@ -27,34 +27,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("at least one instance ID is required".into());
     }
 
+    let concurrency = targets.len().min(25);
     let pool = SessionPool::new(PoolConfig {
-        max_sessions: targets.len(),
-        allow_duplicate_targets: false,
+        max_sessions: concurrency,
+        start_pacer: Some(StartPacer::new("fleet", 3, concurrency)?),
         ..Default::default()
     })
     .await?;
 
-    // Start every session concurrently: the AWS round trip dominates, so doing
-    // this serially would make a ten-instance fleet ten times slower.
-    let results = futures_util::future::join_all(targets.iter().map(|target| {
-        let pool = &pool;
-        let command = command.clone();
-        async move {
-            let outcome = run_one(pool, target, &command).await;
-            (target.clone(), outcome)
-        }
+    // Space dispatches while allowing previously started sessions to progress.
+    let mut results = futures_util::stream::iter(targets.iter().map(|target| {
+        let task = run_one(&pool, target, &command);
+        async move { (target, task.await) }
     }))
-    .await;
+    .buffer_unordered(concurrency);
 
-    for (target, outcome) in results {
+    let mut failures = 0;
+    while let Some((target, outcome)) = results.next().await {
         println!("=== {target} ===");
         match outcome {
             Ok(output) => println!("{}", output.trim_end()),
-            Err(e) => println!("failed: {e}"),
+            Err(e) => {
+                failures += 1;
+                eprintln!("failed: {e}");
+            }
         }
     }
 
-    pool.shutdown().await;
+    pool.shutdown().await?;
+    if failures > 0 {
+        return Err(format!("{failures} session(s) failed").into());
+    }
     Ok(())
 }
 
@@ -64,25 +67,24 @@ async fn run_one(
     command: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let session = pool.start(target).await?;
-    let mut output = session.output();
-    session.wait_ready().await?;
-    session.send(format!("{command}\r").into_bytes()).await?;
-
-    let mut collected = String::new();
-    let deadline = tokio::time::sleep(Duration::from_secs(10));
-    tokio::pin!(deadline);
-
-    loop {
-        tokio::select! {
-            chunk = output.next() => match chunk {
-                Some(chunk) => collected.push_str(&String::from_utf8_lossy(&chunk)),
-                None => break,
-            },
-            () = session.closed() => break,
-            _ = &mut deadline => break,
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut output = session.output();
+        session.wait_ready().await?;
+        session.send(format!("{command}\r").into_bytes()).await?;
+        session.send(&b"exit\r"[..]).await?;
+        let mut collected = Vec::new();
+        while let Some(chunk) = output.next().await {
+            if collected.len() + chunk.len() > 1024 * 1024 {
+                return Err("output exceeded 1 MiB".into());
+            }
+            collected.extend_from_slice(&chunk);
         }
-    }
-
+        if output.lagged() {
+            return Err("output consumer fell behind".into());
+        }
+        Ok(String::from_utf8_lossy(&collected).into_owned())
+    })
+    .await;
     pool.terminate(session.id()).await?;
-    Ok(collected)
+    result?
 }

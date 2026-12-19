@@ -27,8 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .start()
         .await?;
 
-    // Subscribe before sending: output produced before the subscription is not
-    // replayed, so subscribing afterwards can miss the start of the response.
+    // Drain the first bounded reader promptly. Later subscriptions see new bytes only.
     let mut output = session.output();
     session.wait_ready().await?;
 

@@ -422,7 +422,7 @@ fn parse_message_type(bytes: &[u8; MESSAGE_TYPE_LEN]) -> Result<MessageType> {
         .map_err(|e| Error::protocol(format!("MessageType is not valid UTF-8: {e}")))?;
     // Agents pad with spaces; some builds pad with NULs. Trim both.
     let name = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    MessageType::parse(name).ok_or_else(|| Error::protocol(format!("unknown MessageType {name:?}")))
+    MessageType::parse(name).ok_or_else(|| Error::protocol("unknown MessageType"))
 }
 
 #[cfg(test)]

@@ -97,6 +97,7 @@ const TAG_LEN: usize = 16;
 pub struct SessionCrypto {
     /// Ciphertext blob to hand back to the agent so it can derive the same keys.
     cipher_text_blob: Bytes,
+    remaining: std::sync::atomic::AtomicU64,
     encrypt: Aes256Gcm,
     decrypt: Aes256Gcm,
 }
@@ -162,9 +163,18 @@ impl SessionCrypto {
         let (decrypt_half, encrypt_half) = material.split_at(material.len() / 2);
         Ok(Self {
             cipher_text_blob,
+            remaining: std::sync::atomic::AtomicU64::new(1_u64 << 32),
             encrypt: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(encrypt_half)),
             decrypt: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(decrypt_half)),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_key(uses: u64) -> Self {
+        let key = Self::from_key_material(&[1; 64], Bytes::new()).unwrap();
+        key.remaining
+            .store(uses, std::sync::atomic::Ordering::Relaxed);
+        key
     }
 
     /// The KMS ciphertext blob to send to the agent in the handshake response.
@@ -174,6 +184,15 @@ impl SessionCrypto {
 
     /// Encrypt an outbound payload, prepending a fresh random nonce.
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Bytes> {
+        // SP 800-38D §8.3. Reserve before generating the IV, including challenges.
+        // Retransmission reuses the serialized frame and consumes no extra slot.
+        use std::sync::atomic::Ordering::Relaxed;
+        #[allow(deprecated)] // try_update postdates the MSRV.
+        self.remaining
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .map_err(|_| {
+                Error::Crypto("sending key exhausted; start a fresh protected session".into())
+            })?;
         let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
         let ciphertext = self
             .encrypt
@@ -255,6 +274,24 @@ mod tests {
         let (client, _agent) = peers();
         let frame = client.encrypt(b"secret").unwrap();
         assert!(client.decrypt(&frame).is_err());
+    }
+
+    #[test]
+    fn concurrent_users_share_one_key_budget() {
+        let (client, _) = peers();
+        client
+            .remaining
+            .store(8, std::sync::atomic::Ordering::Relaxed);
+        let sent = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..100)
+                .map(|_| scope.spawn(|| client.encrypt(b"x").is_ok()))
+                .collect();
+            jobs.into_iter()
+                .filter_map(|j| j.join().unwrap().then_some(()))
+                .count()
+        });
+        assert_eq!(sent, 8);
+        assert!(client.encrypt(b"x").is_err());
     }
 
     #[test]

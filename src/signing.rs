@@ -96,11 +96,10 @@ impl UpgradeSigner {
 
     /// Sign `request` in place, adding the SigV4 headers.
     pub(crate) async fn sign(&self, request: &mut Request) -> Result<()> {
-        let credentials = self.credentials.provide_credentials().await.map_err(|e| {
-            Error::aws(format!(
-                "could not resolve credentials to sign the data channel: {e}"
-            ))
-        })?;
+        let credentials =
+            self.credentials.provide_credentials().await.map_err(|_| {
+                Error::aws("could not resolve credentials to sign the data channel")
+            })?;
         sign_request(request, &self.region, &credentials, SystemTime::now())
     }
 }
@@ -114,7 +113,7 @@ impl UpgradeSigner {
 pub(crate) fn upgrade_request(stream_url: &str) -> Result<Request> {
     stream_url
         .into_client_request()
-        .map_err(|e| Error::Config(format!("stream URL is not a valid WebSocket URL: {e}")))
+        .map_err(|_| Error::Config("invalid WebSocket upgrade request".into()))
 }
 
 /// Sign an already-built upgrade request, appending the SigV4 headers to it.

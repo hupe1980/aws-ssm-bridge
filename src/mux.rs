@@ -21,6 +21,7 @@
 //!
 //! [xtaci/smux]: https://github.com/xtaci/smux
 
+use crate::metrics::{self, names};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -30,24 +31,19 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tokio_util::sync::PollSender;
 use tracing::{debug, trace, warn};
 
 use crate::errors::{Error, Result};
 use crate::session::Session;
 
-const VERSION: u8 = 1;
-const CMD_SYN: u8 = 0;
-const CMD_FIN: u8 = 1;
-const CMD_PSH: u8 = 2;
-const CMD_NOP: u8 = 3;
-
-/// Fixed smux header size.
-const HEADER_SIZE: usize = 8;
-
-/// Largest payload one smux frame may carry (32 KiB, the xtaci/smux default).
-const MAX_FRAME_PAYLOAD: usize = 32 * 1024;
+mod frame;
+use frame::{
+    decode_frame, Decoded, CMD_FIN, CMD_NOP, CMD_PSH, CMD_SYN, HEADER_SIZE, MAX_FRAME_PAYLOAD,
+    VERSION,
+};
 
 /// Outbound frame queue depth, shared by all streams.
 const FRAME_QUEUE_DEPTH: usize = 256;
@@ -78,23 +74,6 @@ fn control(cmd: u8, stream_id: u32) -> Bytes {
     encode(cmd, stream_id, &[])
 }
 
-/// One decoded frame.
-struct Frame {
-    cmd: u8,
-    stream_id: u32,
-    payload: Bytes,
-}
-
-/// Outcome of trying to decode from the reassembly buffer.
-enum Decoded {
-    /// A complete frame was consumed.
-    Frame(Frame),
-    /// More bytes are needed.
-    Incomplete,
-    /// The stream is not smux and cannot be resynchronised.
-    Corrupt(&'static str),
-}
-
 // ---------------------------------------------------------------------------
 // Shared session state
 // ---------------------------------------------------------------------------
@@ -107,8 +86,7 @@ const REASON_OPEN: u8 = u8::MAX;
 pub enum StreamCloseReason {
     /// The remote sent FIN, or the session ended normally.
     Clean = 0,
-    /// This stream's consumer stopped reading and was evicted to keep the other
-    /// streams flowing. Bytes were lost.
+    /// The reader exceeded its queue or the shared byte allowance. Bytes were lost.
     SlowConsumer = 1,
     /// The multiplexer tore down because the byte stream stopped being valid
     /// smux. Every stream on the session is affected.
@@ -119,7 +97,7 @@ impl std::fmt::Display for StreamCloseReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             StreamCloseReason::Clean => "closed cleanly",
-            StreamCloseReason::SlowConsumer => "evicted: the consumer stopped reading",
+            StreamCloseReason::SlowConsumer => "evicted: queue or byte limit reached",
             StreamCloseReason::Desynchronised => "aborted: smux framing was lost",
         })
     }
@@ -133,11 +111,12 @@ struct StreamEntry {
 
 #[derive(Debug)]
 struct Inner {
+    budget: Arc<crate::budget::Budget>,
     streams: Mutex<HashMap<u32, StreamEntry>>,
     frames: mpsc::Sender<Bytes>,
     next_id: AtomicU32,
     closed: AtomicBool,
-    die: Notify,
+    die: CancellationToken,
 }
 
 impl Inner {
@@ -145,7 +124,10 @@ impl Inner {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.die.notify_waiters();
+        self.die.cancel();
+        if reason == StreamCloseReason::Desynchronised {
+            metrics::counter(names::SMUX_DESYNCS, 1);
+        }
 
         let mut streams = self.lock();
         for entry in streams.values() {
@@ -186,18 +168,24 @@ impl Inner {
             return;
         };
 
-        match inbound.try_send(payload) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                warn!(stream_id, "stream consumer is not keeping up; evicting it");
-                close_reason.store(StreamCloseReason::SlowConsumer as u8, Ordering::Release);
-                self.lock().remove(&stream_id);
-                let _ = self.frames.try_send(control(CMD_FIN, stream_id));
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.lock().remove(&stream_id);
+        if let Ok(charged) = self.budget.track(payload) {
+            match inbound.try_send(charged) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.lock().remove(&stream_id);
+                    return;
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {}
             }
         }
+        metrics::counter(names::STREAMS_EVICTED, 1);
+        warn!(
+            stream_id,
+            "stream queue or session byte limit reached; evicting reader"
+        );
+        close_reason.store(StreamCloseReason::SlowConsumer as u8, Ordering::Release);
+        self.lock().remove(&stream_id);
+        let _ = self.frames.try_send(control(CMD_FIN, stream_id));
     }
 
     /// Handle a FIN: dropping the sender gives the reader a clean EOF.
@@ -218,23 +206,22 @@ impl Inner {
 // ---------------------------------------------------------------------------
 
 /// Reassembles smux frames from the session's byte stream and routes them.
-async fn recv_task(session: Arc<Session>, inner: Arc<Inner>) {
-    let mut output = session.output();
+async fn recv_task(mut output: crate::OutputStream, inner: Arc<Inner>) {
     let mut buf = BytesMut::new();
     let mut reason = StreamCloseReason::Clean;
 
     loop {
         let chunk = tokio::select! {
             biased;
-            () = inner.die.notified() => break,
+            () = inner.die.cancelled() => break,
             chunk = output.next() => chunk,
         };
 
         let Some(chunk) = chunk else {
-            if output.lagged() {
+            if output.lagged() || !buf.is_empty() {
                 // Bytes were dropped between the session and this parser, so
                 // every subsequent frame boundary is guesswork.
-                warn!("smux reader fell behind the session; frame sync is lost");
+                warn!("smux output lagged or ended mid-frame");
                 reason = StreamCloseReason::Desynchronised;
             } else {
                 debug!("session output ended; closing the multiplexer");
@@ -267,7 +254,11 @@ fn dispatch(buf: &mut BytesMut, inner: &Inner) -> std::result::Result<(), &'stat
                 return Err(problem);
             }
             Decoded::Frame(frame) => match frame.cmd {
-                CMD_PSH => inner.route_push(frame.stream_id, frame.payload),
+                CMD_PSH if !frame.payload.is_empty() => {
+                    inner.route_push(frame.stream_id, frame.payload)
+                }
+                // Empty data frames do not signal EOF.
+                CMD_PSH => {}
                 CMD_FIN => {
                     trace!(stream_id = frame.stream_id, "stream closed by the remote");
                     inner.route_fin(frame.stream_id);
@@ -275,77 +266,34 @@ fn dispatch(buf: &mut BytesMut, inner: &Inner) -> std::result::Result<(), &'stat
                 // The agent never opens streams towards the client, and NOP is
                 // pure keep-alive. Both are safely ignored.
                 CMD_SYN | CMD_NOP => {}
-                other => trace!(cmd = other, "ignoring an unknown smux command"),
+                _ => return Err("unknown smux v1 command"),
             },
         }
     }
 }
 
-/// Decode one frame from the front of `buf`, consuming its bytes on success.
-///
-/// A wrong version byte or an over-long length field means the byte stream is
-/// not smux at this offset. smux has no framing marker to resynchronise on, so
-/// the only honest response is to fail the multiplexer rather than guess where
-/// the next frame starts and hand corrupt bytes to a real TCP connection.
-fn decode_frame(buf: &mut BytesMut) -> Decoded {
-    if buf.len() < HEADER_SIZE {
-        return Decoded::Incomplete;
-    }
-    if buf[0] != VERSION {
-        return Decoded::Corrupt("unexpected smux version byte");
-    }
-    let length = u16::from_le_bytes([buf[2], buf[3]]) as usize;
-    if length > MAX_FRAME_PAYLOAD {
-        return Decoded::Corrupt("smux frame length exceeds the protocol maximum");
-    }
-    if buf.len() < HEADER_SIZE + length {
-        return Decoded::Incomplete;
-    }
-
-    buf.advance(1); // version, already validated
-    let cmd = buf.get_u8();
-    buf.advance(2); // length, already read
-    let stream_id = buf.get_u32_le();
-    let payload = buf.split_to(length).freeze();
-
-    Decoded::Frame(Frame {
-        cmd,
-        stream_id,
-        payload,
-    })
-}
-
 /// Writes queued frames to the SSM session, preserving order.
 async fn send_task(session: Arc<Session>, mut frames: mpsc::Receiver<Bytes>, inner: Arc<Inner>) {
     loop {
-        // Enqueue the death notification before the latch check: `Notify` only
-        // wakes futures that are already enqueued, and constructing a `Notified`
-        // does not enqueue it — `enable()` does. Without that, a close landing
-        // between the check and the select is dropped and this task parks.
-        let die = inner.die.notified();
-        tokio::pin!(die);
-        die.as_mut().enable();
-        if inner.is_closed() {
-            break;
-        }
-
         let frame = tokio::select! {
             biased;
-            () = &mut die => break,
-            () = session.closed() => break,
+            () = inner.die.cancelled() => break,
+            // Let the reader drain final bytes and detect truncated frames.
+            () = session.closed() => return,
             frame = frames.recv() => match frame {
                 Some(f) => f,
                 None => break,
             },
         };
 
-        let die = inner.die.notified();
-        tokio::pin!(die);
         tokio::select! {
             biased;
-            () = &mut die => break,
+            () = inner.die.cancelled() => break,
             result = session.send(frame) => {
                 if let Err(e) = result {
+                    if session.is_closed() {
+                        return;
+                    }
                     debug!(error = %e, "session rejected an smux frame");
                     break;
                 }
@@ -366,7 +314,7 @@ async fn keepalive_task(inner: Arc<Inner>) {
     loop {
         tokio::select! {
             biased;
-            () = inner.die.notified() => break,
+            () = inner.die.cancelled() => break,
             _ = ticker.tick() => {
                 if inner.frames.try_send(control(CMD_NOP, 0)).is_err() && inner.is_closed() {
                     break;
@@ -396,6 +344,12 @@ pub struct SmuxConfig {
 /// Create one per port-forwarding session, then call
 /// [`open_stream`](Self::open_stream) for each accepted connection. Dropping the
 /// session closes every stream.
+///
+/// Each inbound queue holds at most 256 × 32 KiB of payload, plus one frame
+/// being read. The outbound queue shares 256 slots across streams, each with
+/// at most 32 KiB and an 8-byte header, plus one frame being sent. These
+/// bounds exclude transport buffers and the session's own queues. Queued
+/// payloads in both directions also count against the session byte budget.
 #[derive(Debug)]
 pub struct SmuxSession {
     inner: Arc<Inner>,
@@ -411,15 +365,16 @@ impl SmuxSession {
     pub fn new(session: Arc<Session>, config: SmuxConfig) -> Self {
         let (frames, frame_rx) = mpsc::channel(FRAME_QUEUE_DEPTH);
         let inner = Arc::new(Inner {
+            budget: Arc::clone(&session.continuity().budget),
             streams: Mutex::new(HashMap::new()),
             frames,
             // Clients use odd stream IDs; the agent would use even ones.
             next_id: AtomicU32::new(1),
             closed: AtomicBool::new(false),
-            die: Notify::new(),
+            die: CancellationToken::new(),
         });
 
-        tokio::spawn(recv_task(Arc::clone(&session), Arc::clone(&inner)));
+        tokio::spawn(recv_task(session.output(), Arc::clone(&inner)));
         tokio::spawn(send_task(session, frame_rx, Arc::clone(&inner)));
         if config.keepalive {
             tokio::spawn(keepalive_task(Arc::clone(&inner)));
@@ -430,6 +385,7 @@ impl SmuxSession {
 
     /// Open a logical stream and announce it to the agent.
     pub fn open_stream(&self) -> Result<SmuxStream> {
+        let mut streams = self.inner.lock();
         if self.inner.is_closed() {
             return Err(Error::SessionClosed("the smux session is closed".into()));
         }
@@ -438,7 +394,7 @@ impl SmuxSession {
         let (inbound, data_rx) = mpsc::channel(STREAM_QUEUE_DEPTH);
         let close_reason = Arc::new(AtomicU8::new(REASON_OPEN));
 
-        self.inner.lock().insert(
+        streams.insert(
             stream_id,
             StreamEntry {
                 inbound,
@@ -446,6 +402,7 @@ impl SmuxSession {
             },
         );
 
+        drop(streams);
         if let Err(e) = self.inner.frames.try_send(control(CMD_SYN, stream_id)) {
             self.inner.lock().remove(&stream_id);
             return Err(match e {
@@ -469,6 +426,13 @@ impl SmuxSession {
             close_reason,
             frames: PollSender::new(self.inner.frames.clone()),
         })
+    }
+
+    /// Wait until the multiplexer shuts down, including after a framing failure.
+    ///
+    /// Cancel-safe. Returns immediately when shutdown has already started.
+    pub async fn closed(&self) {
+        self.inner.die.cancelled().await;
     }
 
     /// Whether the multiplexer has shut down.
@@ -535,7 +499,7 @@ impl AsyncRead for SmuxStream {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
 
-        if this.read_closed {
+        if buf.remaining() == 0 || this.read_closed {
             return Poll::Ready(Ok(()));
         }
 
@@ -587,7 +551,12 @@ impl AsyncWrite for SmuxStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
 
-        if this.write_closed {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if this.write_closed
+            || this.close_reason.load(Ordering::Acquire) == StreamCloseReason::SlowConsumer as u8
+        {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "smux stream is write-closed",
@@ -610,11 +579,14 @@ impl AsyncWrite for SmuxStream {
             ))),
             Poll::Ready(Ok(())) => {
                 let n = buf.len().min(MAX_FRAME_PAYLOAD);
-                this.frames
-                    .send_item(encode(CMD_PSH, this.stream_id, &buf[..n]))
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::BrokenPipe, "smux session is closed")
-                    })?;
+                let frame = encode(CMD_PSH, this.stream_id, &buf[..n]);
+                let Ok(frame) = this.inner.budget.track(frame) else {
+                    this.frames.abort_send();
+                    return Poll::Ready(Err(io::Error::other("smux byte budget exhausted")));
+                };
+                this.frames.send_item(frame).map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "smux session is closed")
+                })?;
                 Poll::Ready(Ok(n))
             }
         }
@@ -670,6 +642,52 @@ mod tests {
         assert_eq!(&frame[2..4], &[5, 0], "length is little-endian");
         assert_eq!(&frame[4..8], &[3, 0, 0, 0], "stream id is little-endian");
         assert_eq!(&frame[8..], b"hello");
+    }
+
+    #[tokio::test]
+    async fn empty_push_is_not_eof_and_shutdown_is_latched() {
+        let (frames, _rx) = mpsc::channel(8);
+        let mux = SmuxSession {
+            inner: Arc::new(Inner {
+                budget: crate::budget::Budget::new(1),
+                streams: Mutex::new(HashMap::new()),
+                frames,
+                next_id: AtomicU32::new(1),
+                closed: AtomicBool::new(false),
+                die: CancellationToken::new(),
+            }),
+        };
+        let mut stream = mux.open_stream().unwrap();
+        let mut wire = BytesMut::from(&control(CMD_PSH, stream.id())[..]);
+        wire.extend_from_slice(&encode(CMD_PSH, stream.id(), b"x"));
+        dispatch(&mut wire, &mux.inner).unwrap();
+        assert_eq!(mux.inner.budget.stats().retained, 1);
+        let mut excess = mux.open_stream().unwrap();
+        mux.inner.route_push(excess.id(), Bytes::from_static(b"y"));
+        assert_eq!(mux.inner.budget.stats().refused, 1);
+        assert!(tokio::io::AsyncWriteExt::write_all(&mut stream, b"z")
+            .await
+            .is_err());
+        assert_eq!(mux.inner.budget.stats().refused, 2);
+        let mut lost = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut excess, &mut lost)
+            .await
+            .unwrap();
+        assert_eq!(excess.close_reason(), Some(StreamCloseReason::SlowConsumer));
+        mux.inner.close(StreamCloseReason::Desynchronised);
+        mux.inner.close(StreamCloseReason::Clean);
+        mux.closed().await;
+        assert!(mux.open_stream().is_err());
+        let mut read = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut read)
+            .await
+            .unwrap();
+        assert_eq!(read, b"x");
+        assert_eq!(mux.inner.budget.stats().retained, 0);
+        assert_eq!(
+            stream.close_reason(),
+            Some(StreamCloseReason::Desynchronised)
+        );
     }
 
     #[test]
@@ -746,6 +764,16 @@ mod tests {
         let mut frame = BytesMut::from(&encode(CMD_PSH, 3, b"payload")[..]);
         frame[0] = 2;
         assert!(matches!(decode_frame(&mut frame), Decoded::Corrupt(_)));
+    }
+
+    #[test]
+    fn invalid_commands_leave_bytes_untouched() {
+        for cmd in [CMD_SYN, CMD_FIN, CMD_NOP, 4, u8::MAX] {
+            let frame = encode(cmd, 3, b"unexpected");
+            let mut buf = BytesMut::from(&frame[..]);
+            assert!(matches!(decode_frame(&mut buf), Decoded::Corrupt(_)));
+            assert_eq!(buf, frame);
+        }
     }
 
     #[test]

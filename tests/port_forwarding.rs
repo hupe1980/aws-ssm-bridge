@@ -312,3 +312,28 @@ fn the_port_forwarding_document_produces_a_port_session() {
     );
     assert_eq!(port_config().session_type(), SessionType::Port);
 }
+
+#[tokio::test]
+async fn bad_forwarding_frame_counts_one_desync() {
+    use aws_ssm_bridge::metrics::{self, names, MetricsRecorder};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static FAILURES: AtomicU64 = AtomicU64::new(0);
+    struct Counter;
+    impl MetricsRecorder for Counter {
+        fn counter(&self, name: &str, value: u64) {
+            if name == names::SMUX_DESYNCS {
+                FAILURES.fetch_add(value, Relaxed);
+            }
+        }
+    }
+    assert!(metrics::register(Box::new(Counter)).is_ok());
+    let gateway = MockGateway::start(Behaviour::SmuxBadFrame).await;
+    let session = port_session(&gateway).await;
+    let mux = SmuxSession::new(session.clone(), SmuxConfig::default());
+    tokio::time::timeout(Duration::from_secs(2), mux.closed())
+        .await
+        .unwrap();
+    drop(mux);
+    session.terminate().await.unwrap();
+    assert_eq!(FAILURES.load(Relaxed), 1);
+}

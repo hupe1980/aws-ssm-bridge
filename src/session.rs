@@ -45,7 +45,7 @@ const MAX_TARGET_CHARS: usize = 400;
 const MAX_REASON_CHARS: usize = 256;
 
 /// Why a session ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CloseReason {
     /// The local application called [`Session::terminate`].
@@ -81,14 +81,20 @@ pub enum CloseReason {
     Protocol(String),
 }
 
+impl std::fmt::Debug for CloseReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 impl std::fmt::Display for CloseReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CloseReason::Terminated => f.write_str("terminated by the local application"),
             CloseReason::AgentClosed { exit_code, detail } => {
                 f.write_str("the agent closed the session")?;
-                if let Some(detail) = detail {
-                    write!(f, ": {detail}")?;
+                if detail.is_some() {
+                    f.write_str(" (remote detail available)")?;
                 }
                 if let Some(code) = exit_code {
                     write!(f, " (exit code {code})")?;
@@ -166,10 +172,14 @@ pub(crate) struct SessionCore {
 }
 
 impl SessionCore {
-    fn new(session_id: String, subscriber_capacity: usize, continuity: Arc<Continuity>) -> Self {
+    pub(crate) fn new(
+        session_id: String,
+        subscriber_capacity: usize,
+        continuity: Arc<Continuity>,
+    ) -> Self {
         Self {
             session_id,
-            fanout: OutputFanout::new(),
+            fanout: OutputFanout::bounded(Arc::clone(&continuity.budget), continuity.reader_limit),
             subscriber_capacity,
             sendable: AtomicBool::new(false),
             sendable_notify: Notify::new(),
@@ -186,12 +196,25 @@ impl SessionCore {
 
     /// End the session, recording why. Only the first caller's reason is kept.
     pub(crate) fn close(&self, reason: CloseReason) {
-        if self.closed.swap(true, Ordering::AcqRel) {
+        let mut stored = lock(&self.close_reason);
+        if stored.is_some() {
             return;
         }
-        // Publish the reason before waking anyone, so a waiter that observes the
-        // close is guaranteed to be able to read why.
-        *lock(&self.close_reason) = Some(reason.clone());
+        // A terminal close cannot fill an unresolved sequence gap. Keep
+        // transport failures resumable so the replacement reader can drain it.
+        let reason = if matches!(reason, CloseReason::AgentClosed { .. })
+            && !self.continuity.incoming.is_empty()
+        {
+            CloseReason::Protocol("session ended with missing output sequences".into())
+        } else {
+            reason
+        };
+        *stored = Some(reason.clone());
+        self.closed.store(true, Ordering::Release);
+        drop(stored);
+        if matches!(reason, CloseReason::DeliveryFailed { .. }) {
+            metrics::counter(names::DELIVERY_FAILURES, 1);
+        }
         if reason == CloseReason::Terminated {
             info!(session_id = %self.session_id, "session terminated");
         } else {
@@ -278,7 +301,11 @@ impl SessionCore {
     }
 
     pub(crate) fn emit_output(&self, data: Bytes) {
-        self.fanout.send(data);
+        if !self.fanout.send(data) {
+            self.close(CloseReason::Protocol(
+                "session output byte budget exhausted".into(),
+            ));
+        }
     }
 
     pub(crate) fn subscribe(&self) -> OutputStream {
@@ -311,10 +338,13 @@ impl SessionCore {
         lock(&self.banner).clone()
     }
 
-    pub(crate) fn set_exit_code(&self, code: Option<i32>) {
-        if code.is_some() {
-            *lock(&self.exit_code) = code;
+    pub(crate) fn set_exit_code(&self, code: i32) -> Result<()> {
+        let mut status = lock(&self.exit_code);
+        if status.is_some_and(|previous| previous != code) {
+            return Err(Error::protocol("conflicting exit statuses"));
         }
+        *status = Some(code);
+        Ok(())
     }
 
     pub(crate) fn exit_code(&self) -> Option<i32> {
@@ -358,6 +388,8 @@ pub struct SessionConfig {
 
     /// How long to wait for the session to become ready before giving up.
     pub ready_timeout: Duration,
+    /// Fail closed unless the agent confirms KMS session encryption.
+    pub require_encryption: bool,
 
     /// How often to send a WebSocket keep-alive ping.
     pub heartbeat_interval: Duration,
@@ -380,6 +412,11 @@ pub struct SessionConfig {
     ///
     /// A subscriber that exceeds this backlog is evicted; see [`OutputStream`].
     pub output_buffer: usize,
+    /// Retained user data across pending writes, retries, reordering and output.
+    /// Control frames, transient encoding and caller-owned results are separate.
+    pub buffer_bytes: usize,
+    /// Maximum queued output bytes per subscriber, in addition to the message cap.
+    pub output_bytes: usize,
 
     /// Which endpoints the data channel may connect to.
     pub endpoint_policy: EndpointPolicy,
@@ -392,10 +429,13 @@ impl Default for SessionConfig {
             document: None,
             reason: None,
             ready_timeout: Duration::from_secs(30),
+            require_encryption: false,
             heartbeat_interval: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(120),
             payload_chunk_size: DEFAULT_PAYLOAD_CHUNK_SIZE,
             output_buffer: DEFAULT_SUBSCRIBER_CAPACITY,
+            buffer_bytes: 64 << 20,
+            output_bytes: 16 << 20,
             endpoint_policy: EndpointPolicy::AwsOnly,
         }
     }
@@ -418,6 +458,49 @@ impl SessionConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.require_encryption && !cfg!(feature = "kms") {
+            return Err(Error::Unsupported(
+                "required encryption needs the kms feature".into(),
+            ));
+        }
+        if self.ready_timeout.is_zero()
+            || self.heartbeat_interval.is_zero()
+            || tokio::time::Instant::now()
+                .checked_add(self.ready_timeout)
+                .is_none()
+        {
+            return Err(Error::Config(
+                "set a positive, finite readiness and heartbeat interval".into(),
+            ));
+        }
+        if self.output_bytes == 0 || self.output_bytes > self.buffer_bytes {
+            return Err(Error::Config(
+                "output_bytes must be positive and no larger than buffer_bytes".into(),
+            ));
+        }
+        if let Some(doc) = &self.document {
+            let expected = match doc.name.as_str() {
+                "AWS-StartPortForwardingSession" | "AWS-StartPortForwardingSessionToRemoteHost" => {
+                    SessionType::Port
+                }
+                ""
+                | "SSM-SessionManagerRunShell"
+                | "AWS-StartInteractiveCommand"
+                | "AWS-StartNonInteractiveCommand"
+                | "AWS-StartSSHSession"
+                | "AWS-PasswordReset" => SessionType::StandardStream,
+                _ => doc.session_type,
+            };
+            if doc.session_type != expected {
+                return Err(Error::Config(
+                    "document and declared stream type disagree".into(),
+                ));
+            }
+        }
+        if self.output_buffer == 0 || self.output_buffer > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(Error::Config("invalid output queue depth".into()));
+        }
+
         if self.target.trim().is_empty() {
             return Err(Error::Config("target must not be empty".into()));
         }
@@ -469,7 +552,7 @@ impl SessionConfig {
 }
 
 /// A resolved SSM document name and its parameters.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DocumentSpec {
     /// Document name, e.g. `AWS-StartPortForwardingSession`.
     pub name: String,
@@ -477,6 +560,14 @@ pub struct DocumentSpec {
     pub parameters: std::collections::HashMap<String, Vec<String>>,
     /// The session type this document produces.
     pub session_type: SessionType,
+}
+
+impl std::fmt::Debug for DocumentSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentSpec")
+            .field("session_type", &self.session_type)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DocumentSpec {
@@ -530,6 +621,10 @@ pub struct Session {
     ssm: Option<Arc<aws_sdk_ssm::Client>>,
     continuity: Arc<Continuity>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    initial_output: Mutex<Option<OutputStream>>,
+    ready_deadline: tokio::time::Instant,
+    released: tokio::sync::OnceCell<std::result::Result<(), String>>,
+    disarmed: AtomicBool,
 }
 
 impl Session {
@@ -551,24 +646,32 @@ impl Session {
             Arc::clone(&continuity),
         ));
 
-        let (commands, tasks) = connection::connect(
-            Arc::clone(&core),
-            ConnectionParams {
-                session_id,
-                target: config.target.clone(),
-                stream_url,
-                token,
-                chunk_size: config.payload_chunk_size,
-                endpoint_policy: config.endpoint_policy,
-                signer,
-                continuity: Arc::clone(&continuity),
-                heartbeat_interval: config.heartbeat_interval,
-                idle_timeout: config.idle_timeout,
-                #[cfg(feature = "kms")]
-                kms,
-            },
+        // A short command can finish before connect returns.
+        let initial_output = Mutex::new(Some(core.subscribe()));
+        let ready_deadline = tokio::time::Instant::now() + config.ready_timeout;
+        let (commands, tasks) = tokio::time::timeout_at(
+            ready_deadline,
+            connection::connect(
+                Arc::clone(&core),
+                ConnectionParams {
+                    intent: connection::Intent::new(&config),
+                    session_id,
+                    target: config.target.clone(),
+                    stream_url,
+                    token,
+                    chunk_size: config.payload_chunk_size,
+                    endpoint_policy: config.endpoint_policy,
+                    signer,
+                    continuity: Arc::clone(&continuity),
+                    heartbeat_interval: config.heartbeat_interval,
+                    idle_timeout: config.idle_timeout,
+                    #[cfg(feature = "kms")]
+                    kms,
+                },
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| Error::Timeout(config.ready_timeout))??;
 
         metrics::counter(names::SESSIONS_STARTED, 1);
         Ok(Self {
@@ -578,6 +681,10 @@ impl Session {
             ssm,
             continuity,
             tasks: Mutex::new(tasks),
+            initial_output,
+            ready_deadline,
+            released: tokio::sync::OnceCell::new(),
+            disarmed: AtomicBool::new(false),
         })
     }
 
@@ -593,14 +700,10 @@ impl Session {
     /// closes the data channel but cannot call `ssm:TerminateSession`. Whoever
     /// started the session owns releasing it.
     ///
-    /// Session encryption is unavailable on an attached session: negotiating a
-    /// KMS data key needs the session's target ID, which `StartSession` knows
-    /// and this entry point does not. An agent that requires encryption will
-    /// fail the handshake.
+    /// For protected sessions use `attach_with_kms` and provide the original target.
     ///
     /// ```no_run
-    /// use aws_ssm_bridge::{Session, SessionConfig};
-    ///
+    /// # use aws_ssm_bridge::{Session, SessionConfig};
     /// # async fn example(id: String, url: String, token: String) -> aws_ssm_bridge::Result<()> {
     /// let session = Session::attach(id, url, token, SessionConfig::new("i-0123456789abcdef0"))
     ///     .await?;
@@ -614,6 +717,12 @@ impl Session {
         config: SessionConfig,
     ) -> Result<Self> {
         config.validate()?;
+        if config.require_encryption {
+            return Err(Error::Config(
+                "required encryption needs attach_with_kms".into(),
+            ));
+        }
+        let continuity = Continuity::fresh(&config);
         Self::open(Opening {
             session_id: session_id.into(),
             config,
@@ -621,9 +730,35 @@ impl Session {
             token: Zeroizing::new(token.into()),
             ssm: None,
             signer: None,
-            continuity: Continuity::fresh(),
+            continuity,
             #[cfg(feature = "kms")]
             kms: None,
+        })
+        .await
+    }
+
+    /// Attach using a caller-provided KMS client and the original target in
+    /// `config`. Requires encryption. Remote teardown stays with the broker.
+    #[cfg(feature = "kms")]
+    pub async fn attach_with_kms(
+        session_id: impl Into<String>,
+        stream_url: impl Into<String>,
+        token: impl Into<String>,
+        mut config: SessionConfig,
+        kms: aws_sdk_kms::Client,
+    ) -> Result<Self> {
+        config.require_encryption = true;
+        config.validate()?;
+        let continuity = Continuity::fresh(&config);
+        Self::open(Opening {
+            session_id: session_id.into(),
+            config,
+            stream_url: stream_url.into(),
+            token: Zeroizing::new(token.into()),
+            ssm: None,
+            signer: None,
+            continuity,
+            kms: Some(kms),
         })
         .await
     }
@@ -641,6 +776,11 @@ impl Session {
     /// The stream state a resumed channel must inherit from this one.
     pub(crate) fn continuity(&self) -> Arc<Continuity> {
         Arc::clone(&self.continuity)
+    }
+
+    /// Current, peak and refused data queue reservations, retained across resume.
+    pub fn buffer_stats(&self) -> crate::BufferStats {
+        self.continuity.budget.stats()
     }
 
     /// Version of the SSM agent on the target, once the handshake has run.
@@ -665,7 +805,7 @@ impl Session {
 
     /// Whether the agent has finished its handshake and will accept data.
     pub fn is_ready(&self) -> bool {
-        self.core.is_sendable()
+        !self.is_closed() && self.core.is_sendable()
     }
 
     /// Whether the session has ended.
@@ -707,29 +847,45 @@ impl Session {
     /// ready — but port forwarding and anything that must not race the
     /// handshake should await it explicitly.
     pub async fn wait_ready(&self) -> Result<()> {
-        let deadline = self.config.ready_timeout;
-        tokio::select! {
+        let error = tokio::select! {
             biased;
-            () = self.core.wait_sendable() => {}
-            () = self.core.closed() => {}
-            _ = tokio::time::sleep(deadline) => {
-                return Err(Error::Timeout(deadline));
+            () = self.core.wait_sendable() => {
+                if self.core.is_sendable() && !self.is_closed() { return Ok(()); }
+                self.closed_error()
             }
+            _ = tokio::time::sleep_until(self.ready_deadline) => Error::Timeout(self.config.ready_timeout),
+        };
+        match self.terminate().await {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(Error::Cleanup {
+                primary: Box::new(error),
+                cleanup: Box::new(cleanup),
+            }),
         }
-        if self.core.is_sendable() {
-            Ok(())
-        } else {
-            Err(self.closed_error())
+    }
+
+    // A caller which has not yet received the handle cannot release it on
+    // cancellation. Only use this for ownership transfer, never a borrowed wait.
+    pub(crate) async fn wait_owned_ready(&self) -> Result<()> {
+        let mut guard = self.ssm.as_ref().map(|client| PendingStart {
+            client,
+            id: Some(self.id().to_owned()),
+        });
+        let result = self.wait_ready().await;
+        if let Some(pending) = &mut guard {
+            pending.id = None;
         }
+        result
     }
 
     /// Subscribe to the session's output.
     ///
-    /// Every subscriber sees the whole stream from the moment it subscribes;
-    /// earlier output is not replayed. Subscribe before sending anything you
-    /// want to see the response to.
+    /// The first subscriber receives buffered output from channel opening.
+    /// Later subscribers start at registration. Check `lagged()` after draining.
     pub fn output(&self) -> OutputStream {
-        self.core.subscribe()
+        lock(&self.initial_output)
+            .take()
+            .unwrap_or_else(|| self.core.subscribe())
     }
 
     /// Send bytes to the remote process's standard input.
@@ -745,7 +901,15 @@ impl Session {
     /// Send `\r`, not `\n`, for Enter: a remote pty maps CR to NL, but Windows
     /// shells behind winpty do not accept a bare LF.
     pub async fn send(&self, data: impl Into<Bytes>) -> Result<()> {
-        self.dispatch(Command::Data(data.into())).await
+        let data = data.into();
+        if data.len() > self.config.buffer_bytes / 2 {
+            return Err(Error::Config(
+                "write exceeds half the session budget; send smaller chunks".into(),
+            ));
+        }
+        // Detach small slices from arbitrarily large caller-owned backing stores.
+        let data = self.continuity.budget.copy(&data)?;
+        self.dispatch(Command::Data(data)).await
     }
 
     /// Tell the remote pty the terminal has been resized.
@@ -786,46 +950,59 @@ impl Session {
     ///
     /// Closes the data channel and calls `ssm:TerminateSession` so AWS releases
     /// the session immediately rather than waiting for its idle timeout.
-    /// Idempotent: extra calls are no-ops that still return `Ok`.
+    /// Concurrent callers share the remote release outcome, even after EOF.
     pub async fn terminate(&self) -> Result<()> {
-        let first = !self.core.is_closed();
         self.core.close(CloseReason::Terminated);
-        self.join_tasks().await;
-
-        if !first {
-            return Ok(());
-        }
-
-        if let Some(ssm) = &self.ssm {
-            // Best-effort: the channel is already down, so a failure here only
-            // means AWS reclaims the session on its own schedule.
-            if let Err(e) = ssm
-                .terminate_session()
-                .session_id(self.id())
-                .send()
-                .await
-                .map_err(Error::from)
-            {
-                warn!(error = %e, "ssm:TerminateSession failed; AWS will reclaim the session on timeout");
-            } else {
-                debug!("session terminated through the SSM API");
-            }
-        }
-        Ok(())
+        let outcome = self
+            .released
+            .get_or_init(|| async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+                let tasks = std::mem::take(&mut *lock(&self.tasks));
+                for mut task in tasks {
+                    if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                        task.abort();
+                    }
+                }
+                if !self.disarmed.load(Ordering::Acquire) {
+                    if let Some(ssm) = &self.ssm {
+                        return release(ssm, self.id()).await.map_err(|e| e.to_string());
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        outcome.clone().map_err(Error::aws)
     }
 
-    /// Wait for the channel tasks to wind down, then drop their handles.
-    async fn join_tasks(&self) {
-        let tasks: Vec<_> = std::mem::take(&mut *lock(&self.tasks));
-        for task in tasks {
-            // Every task exits promptly on close; the timeout only guards
-            // against a socket write that cannot make progress.
-            if tokio::time::timeout(Duration::from_secs(5), task)
-                .await
-                .is_err()
-            {
-                debug!("a data-channel task did not exit within 5s");
-            }
+    pub(crate) fn disarm_termination(&self) {
+        self.disarmed.store(true, Ordering::Release);
+    }
+}
+
+async fn release(ssm: &aws_sdk_ssm::Client, id: &str) -> Result<()> {
+    let budget = Duration::from_secs(5);
+    tokio::time::timeout(budget, ssm.terminate_session().session_id(id).send())
+        .await
+        .map_err(|_| Error::Timeout(budget))?
+        .map_err(|e| Error::from(e).operation("TerminateSession"))?;
+    Ok(())
+}
+
+// Cancellation after receiving an ID must not leave the remote session unattended.
+pub(crate) struct PendingStart<'a> {
+    client: &'a Arc<aws_sdk_ssm::Client>,
+    pub(crate) id: Option<String>,
+}
+
+impl Drop for PendingStart<'_> {
+    fn drop(&mut self) {
+        if let (Some(id), Ok(rt)) = (self.id.take(), tokio::runtime::Handle::try_current()) {
+            let client = Arc::clone(self.client);
+            rt.spawn(async move {
+                if release(&client, &id).await.is_err() {
+                    warn!("cancelled start could not release the AWS session");
+                }
+            });
         }
     }
 }
@@ -947,6 +1124,7 @@ impl SessionManager {
             "starting SSM session"
         );
 
+        let deadline = tokio::time::Instant::now() + config.ready_timeout;
         let mut request = self.ssm.start_session().target(&config.target);
         if let Some(document) = &config.document {
             // `ShellSession` is spelled as the empty document name, because a
@@ -964,54 +1142,83 @@ impl SessionManager {
             request = request.reason(reason);
         }
 
-        let response = request.send().await.map_err(Error::from)?;
+        let response = tokio::time::timeout_at(deadline, request.send())
+            .await
+            .map_err(|_| Error::Timeout(config.ready_timeout))?
+            .map_err(|e| Error::from(e).operation("StartSession"))?;
 
         let session_id = response
             .session_id()
+            .filter(|v| !v.is_empty())
             .ok_or_else(|| Error::aws("StartSession returned no session ID"))?
             .to_owned();
-        let stream_url = response
-            .stream_url()
-            .ok_or_else(|| Error::aws("StartSession returned no stream URL"))?
-            .to_owned();
-        let token = Zeroizing::new(
-            response
-                .token_value()
-                .ok_or_else(|| Error::aws("StartSession returned no token"))?
-                .to_owned(),
-        );
+        let mut pending = self.guard(&session_id);
+        let budget = config.ready_timeout;
+        let open = async {
+            let stream_url = response
+                .stream_url()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| Error::aws("StartSession returned no stream URL"))?
+                .to_owned();
+            let token = Zeroizing::new(
+                response
+                    .token_value()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| Error::aws("StartSession returned no token"))?
+                    .to_owned(),
+            );
 
-        info!(session_id = %session_id, "SSM session created");
+            info!(session_id = %session_id, "SSM session created");
 
-        match Session::open(Opening {
-            session_id: session_id.clone(),
-            config,
-            stream_url,
-            token,
-            ssm: Some(Arc::clone(&self.ssm)),
-            signer: self.signer.clone(),
-            continuity: Continuity::fresh(),
-            #[cfg(feature = "kms")]
-            kms: self.kms.clone(),
-        })
-        .await
-        {
-            Ok(session) => Ok(session),
-            Err(e) => {
-                // `StartSession` succeeded, so the session exists on the AWS
-                // side and counts against the account's concurrent-session
-                // quota even though no data channel was ever opened. Release it
-                // now rather than leaving it to expire on its own timeout.
-                warn!(error = %e, "data channel failed to open; releasing the AWS session");
-                if let Err(cleanup) = self.terminate_session(&session_id).await {
-                    warn!(
-                        error = %cleanup,
-                        "could not release the orphaned session; AWS will reclaim it on timeout"
-                    );
+            let continuity = Continuity::fresh(&config);
+            Session::open(Opening {
+                session_id: session_id.clone(),
+                config,
+                stream_url,
+                token,
+                ssm: Some(Arc::clone(&self.ssm)),
+                signer: self.signer.clone(),
+                continuity,
+                #[cfg(feature = "kms")]
+                kms: self.kms.clone(),
+            })
+            .await
+        };
+        let result = tokio::time::timeout_at(deadline, open)
+            .await
+            .unwrap_or(Err(Error::Timeout(budget)));
+        match result {
+            Ok(mut session) => {
+                pending.id = None;
+                session.ready_deadline = deadline;
+                Ok(session)
+            }
+            Err(primary) => {
+                let cleanup = release(&self.ssm, &session_id).await;
+                pending.id = None;
+                match cleanup {
+                    Ok(()) => Err(primary),
+                    Err(cleanup) => Err(Error::Cleanup {
+                        primary: Box::new(primary),
+                        cleanup: Box::new(cleanup),
+                    }),
                 }
-                Err(e)
             }
         }
+    }
+
+    pub(crate) fn guard(&self, id: &str) -> PendingStart<'_> {
+        PendingStart {
+            client: &self.ssm,
+            id: Some(id.to_owned()),
+        }
+    }
+
+    /// Start and wait for readiness with one deadline across the API and channel.
+    pub async fn start_ready(&self, config: SessionConfig) -> Result<Session> {
+        let session = self.start_session(config).await?;
+        session.wait_owned_ready().await?;
+        Ok(session)
     }
 
     /// Resume a **disconnected** session, keeping the remote process alive.
@@ -1022,11 +1229,8 @@ impl SessionManager {
     /// one. Handing it fresh state would restart both sequence counters at zero
     /// and silently break the session in both directions.
     ///
-    /// Returns `Ok(None)` when the service answers with no token: that means the
-    /// session has **timed out** rather than merely disconnected, and it cannot
-    /// be resumed. The reference plugin prints "Session … timed out." and exits;
-    /// a library has somewhere better to go, so the caller starts a new session
-    /// instead.
+    /// An identity-only response follows the reference plugin's expiry
+    /// convention. Reject incomplete credentials rather than infer expiry.
     pub(crate) async fn resume_session(
         &self,
         session_id: &str,
@@ -1042,17 +1246,21 @@ impl SessionManager {
             .session_id(session_id)
             .send()
             .await
-            .map_err(Error::from)?;
+            .map_err(|e| Error::from(e).operation("ResumeSession"))?;
 
-        let (Some(stream_url), Some(token)) = (response.stream_url(), response.token_value())
-        else {
-            info!(%session_id, "the session cannot be resumed; it has timed out");
-            return Ok(None);
-        };
-        if token.is_empty() {
-            info!(%session_id, "the session cannot be resumed; it has timed out");
-            return Ok(None);
+        if response.session_id() != Some(session_id) {
+            return Err(Error::protocol(
+                "resume returned a different session identity",
+            ));
         }
+        let (stream_url, token) = match (
+            response.stream_url().filter(|v| !v.is_empty()),
+            response.token_value().filter(|v| !v.is_empty()),
+        ) {
+            (Some(url), Some(token)) => (url, token),
+            (None, None) => return Ok(None),
+            _ => return Err(Error::protocol("incomplete resume credentials")),
+        };
 
         Session::open(Opening {
             session_id: session_id.to_owned(),
@@ -1076,7 +1284,7 @@ impl SessionManager {
             .session_id(session_id)
             .send()
             .await
-            .map_err(Error::from)?;
+            .map_err(|e| Error::from(e).operation("TerminateSession"))?;
         Ok(())
     }
 }
@@ -1199,9 +1407,27 @@ mod tests {
         assert_eq!(forward.session_type(), SessionType::Port);
     }
 
+    #[test]
+    fn resumed_core_keeps_outstanding_byte_charges_once() {
+        let state = Continuity::fresh(&SessionConfig::default());
+        let original = SessionCore::new("one".into(), 8, state.clone());
+        let wire = state.budget.track(Bytes::from_static(b"pending")).unwrap();
+        assert!(state.outgoing.track(wire, 1));
+        original.close(CloseReason::Transport("disconnect".into()));
+        let resumed = SessionCore::new("one".into(), 8, state);
+        assert_eq!(resumed.continuity.budget.stats().retained, 7);
+        assert!(resumed.continuity.outgoing.acknowledge(1));
+        assert_eq!(resumed.continuity.budget.stats().retained, 0);
+        assert_eq!(resumed.continuity.budget.stats().peak, 7);
+    }
+
     #[tokio::test]
     async fn close_records_the_first_reason_only() {
-        let core = SessionCore::new("s-1".into(), 8, Continuity::fresh());
+        let core = SessionCore::new(
+            "s-1".into(),
+            8,
+            Continuity::fresh(&SessionConfig::default()),
+        );
         core.close(CloseReason::Transport("socket reset".into()));
         core.close(CloseReason::Terminated);
         assert_eq!(
@@ -1213,7 +1439,11 @@ mod tests {
 
     #[tokio::test]
     async fn closed_resolves_for_waiters_registered_before_and_after() {
-        let core = Arc::new(SessionCore::new("s-1".into(), 8, Continuity::fresh()));
+        let core = Arc::new(SessionCore::new(
+            "s-1".into(),
+            8,
+            Continuity::fresh(&SessionConfig::default()),
+        ));
 
         let waiter = tokio::spawn({
             let core = Arc::clone(&core);
@@ -1237,7 +1467,11 @@ mod tests {
     /// otherwise a caller hangs forever on a channel that will never open.
     #[tokio::test]
     async fn closing_releases_tasks_waiting_to_send() {
-        let core = Arc::new(SessionCore::new("s-1".into(), 8, Continuity::fresh()));
+        let core = Arc::new(SessionCore::new(
+            "s-1".into(),
+            8,
+            Continuity::fresh(&SessionConfig::default()),
+        ));
         let waiter = tokio::spawn({
             let core = Arc::clone(&core);
             async move { core.wait_sendable().await }
@@ -1255,7 +1489,11 @@ mod tests {
     async fn output_stops_when_the_session_closes() {
         use futures_util::StreamExt;
 
-        let core = SessionCore::new("s-1".into(), 8, Continuity::fresh());
+        let core = SessionCore::new(
+            "s-1".into(),
+            8,
+            Continuity::fresh(&SessionConfig::default()),
+        );
         let mut output = core.subscribe();
         core.emit_output(Bytes::from_static(b"hello"));
         core.close(CloseReason::Terminated);
@@ -1343,7 +1581,11 @@ mod tests {
 
     #[tokio::test]
     async fn pause_publication_stops_sending_until_resumed() {
-        let core = Arc::new(SessionCore::new("s-1".into(), 8, Continuity::fresh()));
+        let core = Arc::new(SessionCore::new(
+            "s-1".into(),
+            8,
+            Continuity::fresh(&SessionConfig::default()),
+        ));
         core.set_sendable(true);
         assert!(core.is_sendable());
 
@@ -1362,3 +1604,7 @@ mod tests {
             .expect("resuming must release waiters");
     }
 }
+
+#[cfg(test)]
+#[path = "live_recovery.rs"]
+mod live_recovery;

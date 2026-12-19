@@ -52,9 +52,7 @@ the Amazon Message Gateway Service, and a token.
 </svg>
 </figure>
 
-The token goes in the **open message**, never in the URL. The reference plugin
-does the same, and the reason matters: a URL is recorded by proxies, connection
-traces and crash reports; a WebSocket payload is not.
+The session token travels in the open message. Keep URLs and frames out of logs.
 
 ### Signing the upgrade
 
@@ -65,7 +63,14 @@ and friends) are added by the dialer afterwards and were never part of the
 canonical request. The body is empty, so the payload hash is the SHA-256 of zero
 bytes.
 
-Two cases go unsigned, both deliberately:
+The client checks the negotiated type against the requested document.
+`Standard_Stream`, `InteractiveCommands` and `NonInteractiveCommands` are stream
+types. SSH can use the `Port` wire type without creating a local listener.
+The peer cannot choose a new local bind address or socket.
+
+The following upgrades go unsigned.
+
+- Explicit test endpoints under `EndpointPolicy::AllowAny`.
 
 - **A presigned stream URL**, which already authenticates itself. Signing it
   again would put two credentials on one request.
@@ -196,8 +201,8 @@ client                                agent
 | `seq > expected` | Buffer and acknowledge, so the agent stops resending it |
 | `seq < expected` | Already processed — drop **without** acknowledging |
 
-That last row is not an oversight. A second acknowledgement for a retired
-sequence number confuses the agent's own buffer accounting.
+A repeated buffered frame uses the existing slot. Conflicting bytes or types
+for that slot close the session. A full buffer leaves new sequences unacknowledged.
 
 **Outbound**, only the head of the queue is ever retransmitted: the agent
 processes the stream strictly in order, so resending later messages while the
@@ -237,6 +242,18 @@ sequence number is issued exactly once.
 The adaptive RTO is a deliberate divergence: the reference implementation uses a
 fixed 200 ms, which retransmits constantly on a link whose round trip exceeds it.
 
+
+### Terminal integrity
+
+The [agent](https://github.com/aws/amazon-ssm-agent/blob/3f067584afc1/agent/session/shell/shell.go#L859-L873)
+can send `EXIT_CODE: N` in a type 12 frame. The same text in stdout is ordinary
+output. A missing status leaves the result unknown.
+
+A zero exit code alone is insufficient. A terminal close with buffered
+out-of-order messages leaves a gap and fails capture. A WebSocket error close
+also interrupts capture. Diagnostics include the numeric close code and omit
+remote text. A transport interruption may retain reordered data for same-ID
+resume. The one-shot command helper never initiates recovery.
 
 ## Chunking
 
@@ -376,10 +393,9 @@ pins the base64 form with tests in `handshake.rs` for exactly that reason. It is
 the same class of trap as the [MessageId byte order](#the-messageid-trap): a
 silent, cross-language encoding mismatch that no type checker catches.
 
-The encryption context is
-`{"aws:ssm:SessionId": …, "aws:ssm:TargetId": …}` and must match on both sides,
-which is why an attached session (`Session::attach`) cannot use encryption — it
-never learns the target ID.
+The KMS encryption context includes `aws:ssm:SessionId` and `aws:ssm:TargetId`.
+For a brokered session, use `Session::attach_with_kms` with the original target
+and an explicit KMS client. The broker owns remote termination.
 
 Both principals need KMS grants: `kms:GenerateDataKey` for the caller and
 `kms:Decrypt` for the target's instance profile.
@@ -390,8 +406,6 @@ end up with a plaintext session because a client was compiled without a flag.
 
 
 ## Divergences from the reference plugin
-
-Everything here is a deliberate, tested choice, not an accident of porting.
 
 | Area | Reference plugin | This crate | Why |
 |:---|:---|:---|:---|

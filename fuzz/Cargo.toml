@@ -36,3 +36,10 @@ path = "fuzz_targets/acknowledge.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_smux"
+path = "fuzz_targets/smux.rs"
+test = false
+doc = false
+bench = false

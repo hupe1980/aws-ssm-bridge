@@ -15,6 +15,49 @@ use crate::{
     SessionManager, ShutdownSignal,
 };
 
+/// Raw combined output, exit status, capture outcome and cleanup diagnostics.
+#[pyclass(name = "CommandResult", frozen)]
+#[derive(Debug)]
+pub struct PyCommandResult(crate::CommandResult);
+
+#[pymethods]
+impl PyCommandResult {
+    #[getter]
+    fn output<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.0.output)
+    }
+    #[getter]
+    fn exit_code(&self) -> Option<i32> {
+        self.0.exit_code
+    }
+    #[getter]
+    fn outcome(&self) -> &'static str {
+        use crate::CommandOutcome::*;
+        match self.0.outcome {
+            Exited => "exited",
+            UnknownExit => "unknown_exit",
+            TimedOut => "timed_out",
+            Truncated => "truncated",
+            Interrupted => "interrupted",
+        }
+    }
+    #[getter]
+    fn success(&self) -> bool {
+        self.0.success()
+    }
+    #[getter]
+    fn cleanup_error(&self) -> Option<String> {
+        self.0.cleanup_error.as_ref().map(ToString::to_string)
+    }
+    #[getter]
+    fn failure(&self) -> Option<&str> {
+        self.0.failure.as_deref()
+    }
+    fn __repr__(&self) -> String {
+        format!("{:?}", self.0)
+    }
+}
+
 /// Starts SSM sessions.
 ///
 /// ```python
@@ -47,6 +90,35 @@ impl PySessionManager {
         })
     }
 
+    /// Run one command. The timeout covers opening and collecting.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target, command, *, timeout=30.0, max_bytes=8388608, require_encryption=false, document_name=None))]
+    fn run_command<'py>(
+        &self,
+        py: Python<'py>,
+        target: String,
+        command: String,
+        timeout: f64,
+        max_bytes: usize,
+        require_encryption: bool,
+        document_name: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = crate::CommandOptions {
+            document_name,
+            timeout: seconds(timeout, "timeout")?,
+            max_bytes,
+            require_encryption,
+        };
+        let manager = self.inner.clone();
+        future_into_py(py, async move {
+            manager
+                .run_command_with(SessionConfig::new(target), command, options)
+                .await
+                .map(PyCommandResult)
+                .map_err(to_py_err)
+        })
+    }
+
     /// Start a session.
     ///
     /// Args:
@@ -62,7 +134,9 @@ impl PySessionManager {
         parameters = None,
         reason = None,
         ready_timeout = 30.0,
+        *, require_encryption = false,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn start_session<'py>(
         &self,
         py: Python<'py>,
@@ -71,9 +145,11 @@ impl PySessionManager {
         parameters: Option<HashMap<String, Vec<String>>>,
         reason: Option<String>,
         ready_timeout: f64,
+        require_encryption: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let manager = self.inner.clone();
-        let config = build_config(target, document_name, parameters, reason, ready_timeout)?;
+        let mut config = build_config(target, document_name, parameters, reason, ready_timeout)?;
+        config.require_encryption = require_encryption;
 
         future_into_py(py, async move {
             let session = manager.start_session(config).await.map_err(to_py_err)?;
@@ -84,13 +160,14 @@ impl PySessionManager {
     }
 
     /// Start a port-forwarding session to a port on the instance itself.
-    #[pyo3(signature = (target, remote_port, reason = None))]
+    #[pyo3(signature = (target, remote_port, reason = None, *, require_encryption=false))]
     fn start_port_forward<'py>(
         &self,
         py: Python<'py>,
         target: String,
         remote_port: u16,
         reason: Option<String>,
+        require_encryption: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let manager = self.inner.clone();
         let config = SessionConfig {
@@ -98,6 +175,7 @@ impl PySessionManager {
                 &crate::documents::PortForwardingSession::new(remote_port),
             )),
             reason,
+            require_encryption,
             ..SessionConfig::new(target)
         };
         future_into_py(py, async move {
@@ -110,7 +188,7 @@ impl PySessionManager {
 
     /// Start a port-forwarding session that reaches `host:remote_port` through
     /// the target instance.
-    #[pyo3(signature = (target, host, remote_port, reason = None))]
+    #[pyo3(signature = (target, host, remote_port, reason = None, *, require_encryption=false))]
     fn start_remote_port_forward<'py>(
         &self,
         py: Python<'py>,
@@ -118,6 +196,7 @@ impl PySessionManager {
         host: String,
         remote_port: u16,
         reason: Option<String>,
+        require_encryption: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let manager = self.inner.clone();
         let config = SessionConfig {
@@ -125,6 +204,7 @@ impl PySessionManager {
                 &crate::documents::PortForwardingToRemoteHost::new(host, remote_port),
             )),
             reason,
+            require_encryption,
             ..SessionConfig::new(target)
         };
         future_into_py(py, async move {
@@ -166,7 +246,10 @@ fn build_config(
     let document = document_name.map(|name| {
         // The session type only decides whether PortForwarder will accept this
         // session, and only the two forwarding documents are multiplexed.
-        let session_type = if name.starts_with("AWS-StartPortForwardingSession") {
+        let session_type = if matches!(
+            name.as_str(),
+            "AWS-StartPortForwardingSession" | "AWS-StartPortForwardingSessionToRemoteHost"
+        ) {
             SessionType::Port
         } else {
             SessionType::StandardStream
@@ -189,12 +272,11 @@ fn build_config(
 /// Convert a Python float to a `Duration`, rejecting the values that would
 /// otherwise panic inside `Duration::from_secs_f64`.
 fn seconds(value: f64, name: &str) -> PyResult<Duration> {
-    if !value.is_finite() || value < 0.0 || value > Duration::MAX.as_secs_f64() {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "{name} must be a finite, non-negative number of seconds, got {value}"
-        )));
-    }
-    Ok(Duration::from_secs_f64(value))
+    Duration::try_from_secs_f64(value).map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "{name} must be a finite, non-negative number of seconds"
+        ))
+    })
 }
 
 /// An open SSM session.
@@ -318,8 +400,8 @@ impl PySession {
 
     /// Subscribe to the session's output.
     ///
-    /// Returns an async iterator of `bytes`. Subscribe before sending anything
-    /// you want to see the response to; earlier output is not replayed.
+    /// The first iterator receives bounded output from opening. Later
+    /// iterators see new bytes only. Slow iterators raise SsmClosedError.
     fn output(&self) -> PyOutputStream {
         PyOutputStream {
             inner: Arc::new(tokio::sync::Mutex::new(self.inner.output())),
@@ -340,7 +422,7 @@ impl PySession {
         let session = Arc::clone(&slf.inner);
         let handle: Py<PySession> = slf.into();
         future_into_py(py, async move {
-            session.wait_ready().await.map_err(to_py_err)?;
+            session.wait_owned_ready().await.map_err(to_py_err)?;
             Ok(handle)
         })
     }
@@ -354,11 +436,16 @@ impl PySession {
         _exc_value: Option<Bound<'_, PyAny>>,
         _traceback: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let has_error = _exc_type.is_some();
         let session = Arc::clone(&self.inner);
         future_into_py(py, async move {
             // Best effort: an exception propagating out of __aexit__ would mask
             // whatever the body was already raising.
-            let _ = session.terminate().await;
+            if let Err(error) = session.terminate().await {
+                if !has_error {
+                    return Err(to_py_err(error));
+                }
+            }
             Ok(false) // do not suppress exceptions
         })
     }
@@ -392,12 +479,16 @@ impl PyOutputStream {
 
         let stream = Arc::clone(&self.inner);
         let future = future_into_py(py, async move {
-            match stream.lock().await.recv().await {
+            let mut reader = stream.lock().await;
+            match reader.recv().await {
                 // Re-attach to the interpreter to build a real `bytes` object.
                 // Returning `Vec<u8>` would hand Python a list of ints instead.
                 Some(chunk) => Ok(Python::attach(|py| {
                     PyBytes::new(py, &chunk).unbind().into_any()
                 })),
+                None if reader.lagged() => Err(super::SsmClosedError::new_err(
+                    "output consumer fell behind; stream incomplete",
+                )),
                 None => Err(PyStopAsyncIteration::new_err(())),
             }
         })?;

@@ -6,20 +6,20 @@ weight = 5
 
 ## Install
 
-```sh
-pip install aws-ssm-bridge
-```
-
-Wheels are `abi3` for CPython 3.8 and later. The Rust core, including terminal
-handling and KMS session encryption, is compiled in.
-
-Building from source:
+Install in a virtual environment with CPython 3.8 or later.
 
 ```sh
-pip install maturin
-maturin develop --release
+python -m pip install 'aws-ssm-bridge~=0.7.0'
 ```
 
+Grant `ssm:StartSession` for the target and requested document, and
+`ssm:TerminateSession` for your sessions. Replace the sample ID with a managed
+node in your configured region.
+
+Use GIL-enabled CPython for the `abi3` wheel. Free-threaded builds require a
+different ABI. Recovery, fleet admission and buffer accounting are currently
+Rust APIs. A Python session context waits for readiness on entry and attempts
+termination on exit. Use `async with` to cover errors in the body.
 
 ## Quick start
 
@@ -27,22 +27,41 @@ maturin develop --release
 import asyncio
 from aws_ssm_bridge import SessionManager
 
-async def main():
-    manager = await SessionManager.new(region="eu-central-1")
 
-    # The context manager waits for the session to become ready on entry, and terminates
-    # the session on exit, including when the body raises.
-    async with await manager.start_session("i-0123456789abcdef0") as session:
-        await session.send(b"uname -a\r")
-        async for chunk in session.output():
-            print(chunk.decode(errors="replace"), end="")
+async def main() -> None:
+    manager = await SessionManager.new()
+    result = await manager.run_command("i-0123456789abcdef0", "uname -a")
+    if result.success:
+        print(result.output.decode(errors="replace"), end="")
+    else:
+        raise SystemExit(
+            f"{result.outcome}, exit={result.exit_code}, cleanup={result.cleanup_error}"
+        )
+
 
 asyncio.run(main())
 ```
 
-Send `\r`, not `\n`. A remote pty maps carriage return to newline; Windows shells
-behind winpty do not accept a bare line feed.
+Check that `AWS-StartNonInteractiveCommand` is available in your region.
+To use your own `NonInteractiveCommands` document with a `command` parameter,
+set `document_name="Team-Command"`. Enable separate output streams in the document
+for agents that support exit status reporting.
 
+Startup failures raise an exception. Once open, the result keeps up to **8 MiB** of combined output
+in wire order. The **30 s** deadline covers startup and capture. Bounded
+cleanup can take additional time. No command is automatically replayed.
+
+| Rust outcome | Python outcome | What to do |
+|---|---|---|
+| `Exited` | `exited` | Check success. Empty output with status zero and successful cleanup is valid. |
+| `UnknownExit` | `unknown_exit` | The agent supplied no usable status. Verify the effect independently. |
+| `TimedOut` | `timed_out` | Treat output as partial. Check remote state before retrying. |
+| `Truncated` | `truncated` | The prefix reached the byte cap and another byte arrived. Use streaming for larger responses. |
+| `Interrupted` | `interrupted` | Inspect `failure` and check connectivity or reader overflow. |
+
+Check `cleanup_error` separately. Local cancellation schedules best-effort
+release once the AWS session ID is known. Cancellation cannot guarantee that
+the remote command stopped. Treat command text and output as sensitive.
 
 ## `SessionManager`
 
@@ -56,9 +75,10 @@ manager = await SessionManager.new(region="us-east-1")    # pinned
 
 | Method | Purpose |
 |:---|:---|
-| `start_session(target, document_name=None, parameters=None, reason=None, ready_timeout=30.0)` | Shell, or any document |
-| `start_port_forward(target, remote_port, reason=None)` | Forward a port on the instance |
-| `start_remote_port_forward(target, host, remote_port, reason=None)` | Forward through the instance |
+| `run_command(target, command, *, timeout=30.0, max_bytes=8388608, require_encryption=False, document_name=None)` | One bounded command |
+| `start_session(target, document_name=None, parameters=None, reason=None, ready_timeout=30.0, *, require_encryption=False)` | Shell, or any document |
+| `start_port_forward(target, remote_port, reason=None, *, require_encryption=False)` | Forward a port on the instance |
+| `start_remote_port_forward(target, host, remote_port, reason=None, *, require_encryption=False)` | Forward through the instance |
 | `terminate_session(session_id)` | Terminate by ID, without a session object |
 
 `target` may be an instance ID, an `mi-` managed instance, an `ecs:` task, or an
@@ -89,8 +109,8 @@ await session.terminate()
 
 ### Reading output
 
-`output()` returns an async iterator. Subscribe **before** sending — output
-produced earlier is not replayed.
+The first iterator includes bounded output from opening. Later readers see new
+bytes only. An evicted reader raises `SsmClosedError`.
 
 ```python
 stream = session.output()
@@ -179,13 +199,16 @@ every exit path. Requires a real terminal on stdin and stdout; raises
 ```python
 from aws_ssm_bridge import connect, run_command
 
-session = await connect("i-0123456789abcdef0")               # one-call shell
-output  = await run_command("i-0123456789abcdef0", "uptime") # no pty, returns str
+async with await connect("i-0123456789abcdef0") as session:
+    await session.send(b"exit\r")
+
+result = await run_command("i-0123456789abcdef0", "uptime")
+if result.success:
+    text = result.output.decode("utf-8", errors="replace")
 ```
 
-Fine for scripts. For anything that opens several sessions, build a
-`SessionManager` and reuse it.
-
+The helper includes manager creation in the deadline. Reuse a `SessionManager`
+for multiple calls. Check `result.success` before decoding the output.
 
 ## Errors
 

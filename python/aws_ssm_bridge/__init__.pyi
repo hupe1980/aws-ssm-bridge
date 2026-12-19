@@ -98,8 +98,8 @@ class Session:
     def output(self) -> OutputStream:
         """Subscribe to the session's output.
 
-        Every subscriber sees the stream from the moment it subscribes; earlier
-        output is not replayed. Subscribe before sending.
+        The first iterator includes bounded output from opening. Later
+        iterators receive new data only. Overflow raises SsmClosedError.
         """
 
     async def terminate(self) -> None:
@@ -113,12 +113,32 @@ class Session:
         traceback: TracebackType | None = None,
     ) -> bool: ...
 
+class CommandResult:
+    @property
+    def output(self) -> bytes: ...
+    @property
+    def exit_code(self) -> int | None: ...
+    @property
+    def outcome(self) -> str: ...
+    @property
+    def success(self) -> bool: ...
+    @property
+    def failure(self) -> str | None: ...
+    @property
+    def cleanup_error(self) -> str | None: ...
+
 class SessionManager:
     """Starts SSM sessions. Build one and reuse it."""
 
     @staticmethod
     async def new(region: str | None = None) -> SessionManager:
         """Build a manager, optionally pinned to a region."""
+
+    async def run_command(
+        self, target: str, command: str, *, timeout: float = 30.0,
+        max_bytes: int = 8388608, require_encryption: bool = False,
+        document_name: str | None = None,
+    ) -> CommandResult: ...
 
     async def start_session(
         self,
@@ -127,6 +147,7 @@ class SessionManager:
         parameters: Mapping[str, Sequence[str]] | None = None,
         reason: str | None = None,
         ready_timeout: float = 30.0,
+        *, require_encryption: bool = False,
     ) -> Session:
         """Start a session.
 
@@ -135,12 +156,12 @@ class SessionManager:
         """
 
     async def start_port_forward(
-        self, target: str, remote_port: int, reason: str | None = None
+        self, target: str, remote_port: int, reason: str | None = None, *, require_encryption: bool = False
     ) -> Session:
         """Start a session forwarding a port on the instance itself."""
 
     async def start_remote_port_forward(
-        self, target: str, host: str, remote_port: int, reason: str | None = None
+        self, target: str, host: str, remote_port: int, reason: str | None = None, *, require_encryption: bool = False
     ) -> Session:
         """Start a session forwarding through the instance to ``host``."""
 
@@ -185,11 +206,13 @@ class InteractiveShell:
         """
 
 async def connect(
-    target: str, *, region: str | None = None, reason: str | None = None
+    target: str, *, region: str | None = None, reason: str | None = None,
+    require_encryption: bool = False
 ) -> Session:
     """Open a shell session in one call."""
 
 async def run_command(
-    target: str, command: str, *, region: str | None = None, timeout: float = 30.0
-) -> str:
-    """Run one command without a pty and return its output."""
+    target: str, command: str, *, region: str | None = None, timeout: float = 30.0,
+    max_bytes: int = 8388608, require_encryption: bool = False,
+    document_name: str | None = None,
+) -> CommandResult: ...

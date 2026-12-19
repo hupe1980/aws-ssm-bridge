@@ -6,11 +6,10 @@
 <section class="hero">
   <div class="wrap">
     <p class="eyebrow">Rust · Python · MIT</p>
-    <h1>AWS Session Manager,<br>as a library.</h1>
+    <h1>AWS Session Manager<br>for Rust and Python</h1>
     <p class="hero-sub">
-      Open sessions, stream bytes and forward ports from inside your own async
-      application. No <code>session-manager-plugin</code> binary, no subprocess,
-      no scraping stdout.
+      Run commands, stream shell output and forward TCP ports from Tokio or
+      asyncio. Connect directly to AWS Systems Manager without a CLI plugin.
     </p>
 
     <div class="cta">
@@ -27,6 +26,9 @@
 </section>
 
 <section class="wrap band">
+  <h2>Run a command on a managed node</h2>
+  <p>Configure AWS credentials and a region, then replace the sample node ID.
+    <a href="{{ get_url(path='@/docs/getting-started.md#prerequisites') }}">Check IAM permissions</a>.</p>
   <div class="tabs" data-tabs>
     <div class="tablist" role="tablist" aria-label="Language">
       <button role="tab" aria-selected="true" aria-controls="tab-rust" id="lbl-rust">Rust</button>
@@ -44,31 +46,31 @@
 </section>
 
 <section class="wrap band">
-  <h2>What you get</h2>
+  <h2>Session features</h2>
   <div class="grid">
     <div class="card">
       <h3>Shell &amp; command sessions</h3>
-      <p>Interactive shells, plus both <code>AWS-Start*Command</code> documents, with typed wrappers so a wrong parameter name is a compile error.</p>
+      <p>Capture bytes, exit status and cleanup errors. Set a deadline and an output limit per command.</p>
     </div>
     <div class="card">
       <h3>Port forwarding</h3>
-      <p>smux-multiplexed, so many concurrent TCP connections share one WebSocket without blocking or corrupting each other.</p>
+      <p>Share a WebSocket across TCP connections. Slow readers have bounded queues and observable eviction.</p>
     </div>
     <div class="card">
       <h3>KMS session encryption</h3>
-      <p>AES-256-GCM end-to-end for accounts that mandate it. A client that cannot negotiate it fails the handshake rather than downgrading.</p>
+      <p>Require a KMS handshake before accepting session data.</p>
     </div>
     <div class="card">
       <h3>Interactive terminal</h3>
-      <p>Raw byte passthrough, SIGWINCH resize, and terminal restoration on every exit path — panics included.</p>
+      <p>Send raw input, follow terminal resizes and restore terminal settings on exit.</p>
     </div>
     <div class="card">
       <h3>Reconnection</h3>
-      <p>Dropped connections are resumed, keeping the same session and the same remote shell. An output stream that outlives the channel beneath it.</p>
+      <p>Observe when the original session is ready again. Replacement requires explicit opt-in.</p>
     </div>
     <div class="card">
       <h3>Python bindings</h3>
-      <p>The full async API with type stubs and context managers, shipped as an <code>abi3</code> wheel for CPython 3.8 and later.</p>
+      <p>Typed async commands, sessions and TCP forwarding in an <code>abi3</code> wheel for GIL-enabled CPython.</p>
     </div>
   </div>
 </section>
@@ -76,19 +78,11 @@
 <section class="wrap band">
   <div class="split">
     <div>
-      <h2>One guarantee everything else rests on</h2>
-      <p>
-        A session is either running or closed. <em>Every</em> way it can end — a
-        clean <code>terminate()</code>, the agent hanging up, a dead network, a
-        protocol violation — resolves <code>closed()</code> and records a
-        <code>CloseReason</code>.
-      </p>
-      <p>
-        That is what makes the layers above it work: the port forwarder stops
-        accepting when the tunnel dies, the pool reaps dead entries, and
-        reconnection knows when to rebuild. There is no state in which the handle
-        looks alive but nothing is running.
-      </p>
+      <h2>How do I detect a disconnect?</h2>
+      <p>Await <code>session.closed()</code> and check <code>close_reason()</code>.
+        A network timeout, remote exit and local shutdown each have a distinct reason.</p>
+      <p>For a one-shot command, check <code>success</code>. Empty output can
+        mean success. Missing exit status means the result is unknown.</p>
       <p><a class="arrow" href="{{ get_url(path='@/docs/architecture.md') }}">How it is put together</a></p>
     </div>
     <div>
@@ -98,31 +92,11 @@
 </section>
 
 <section class="wrap band">
-  <h2>Built to be verified, not trusted</h2>
-  <div class="grid grid-4">
-    <div class="stat">
-      <strong>forbid</strong>
-      <span><code>unsafe_code</code> is forbidden crate-wide</span>
-    </div>
-    <div class="stat">
-      <strong>Fuzzed</strong>
-      <span>The message, handshake and acknowledgement parsers</span>
-    </div>
-    <div class="stat">
-      <strong>Verified</strong>
-      <span>SHA-256 payload digests, like the reference plugin</span>
-    </div>
-    <div class="stat">
-      <strong>Pinned</strong>
-      <span>Wire format locked by byte-offset tests</span>
-    </div>
-  </div>
-  <p class="muted">
-    The data channel refuses any endpoint that is not an AWS SSM messages host,
-    signs its WebSocket upgrade with SigV4, and keeps the session token in the
-    open message — never in a URL, where proxies and traces would record it.
-    <a class="arrow" href="{{ get_url(path='@/docs/security.md') }}">Read the threat model</a>
-  </p>
+  <h2>Do I need inbound SSH access?</h2>
+  <p>No. The client and SSM Agent connect to AWS over outbound connections.
+    The managed node must be registered with Systems Manager. For TCP forwarding,
+    the node must also be able to reach the destination.
+    <a href="{{ get_url(path='@/docs/security.md') }}">Review the security model</a>.</p>
 </section>
 
 <section class="wrap band closing">
@@ -144,8 +118,7 @@
 </section>
 
 <p class="disclaimer wrap">
-  Not affiliated with AWS. This is an independent implementation of a protocol
-  documented by observation, not endorsed or sponsored by Amazon Web Services, Inc.
+  Independent project, unaffiliated with AWS.
 </p>
 
 </main>
