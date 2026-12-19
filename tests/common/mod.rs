@@ -198,6 +198,10 @@ async fn serve_connection(
         return;
     }
 
+    stream
+        .set_nodelay(true)
+        .expect("disable Nagle on mock gateway");
+
     // `accept_hdr_async` rather than `accept_async`: the upgrade request is the
     // only place the SigV4 headers appear, so a test that wants to assert on
     // them needs the gateway to have seen them.

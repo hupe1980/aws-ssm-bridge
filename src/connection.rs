@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_with_config,
     tungstenite::{self, Message},
     MaybeTlsStream, WebSocketStream,
 };
@@ -536,7 +536,8 @@ async fn dial(url: &str, signer: Option<&UpgradeSigner>) -> Result<WsStream> {
             Some(signer) => signer.sign(&mut request).await?,
             None => {}
         }
-        match connect_async(request).await {
+        // Send small terminal input and protocol acknowledgements immediately.
+        match connect_async_with_config(request, None, true).await {
             Ok((ws, response)) => {
                 debug!(status = ?response.status(), attempt, "WebSocket connected");
                 return Ok(ws);
