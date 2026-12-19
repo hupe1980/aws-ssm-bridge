@@ -25,6 +25,9 @@ jobs:
           cmp Cargo.lock "$RUNNER_TEMP/base/Cargo.lock"
           cp tests/performance.rs "$RUNNER_TEMP/base/tests/"
           cp tests/common/*.rs "$RUNNER_TEMP/base/tests/common/"
+          # Hold TCP_NODELAY constant to isolate command collection cost.
+          sed -i 's/    connect_async,$/    connect_async_with_config,/;s/connect_async(request)/connect_async_with_config(request, None, true)/' "$RUNNER_TEMP/base/src/connection.rs"
+          git -C "$RUNNER_TEMP/base" diff -- src/connection.rs
           cp src/metrics.rs "$RUNNER_TEMP/base/src/"
           sed -i '/let deadline = tokio/i\        let invoked = std::time::Instant::now();
           /let n = chunk.len().min/i\            if output.is_empty() {crate::metrics::histogram(crate::metrics::names::COMMAND_FIRST_BYTE_SECONDS,invoked.elapsed().as_secs_f64());}' "$RUNNER_TEMP/base/src/command.rs"
@@ -46,7 +49,9 @@ jobs:
           os.sched_setaffinity(0, {max(os.sched_getaffinity(0))})
           def trial(name):
               output = subprocess.check_output([root/name, "--exact", "command_capture", "--ignored", "--nocapture"], text=True)
-              match = re.search(r"^COMMAND (\d+) (\S+)", output, re.M)
+              match = re.search(r"COMMAND (\d+) ([0-9.eE+-]+)", output)
+              if match is None:
+                  raise RuntimeError(output[-600:])
               return int(match[1]), float(match[2])
           for name in ["before", "after"]:
               trial(name)
