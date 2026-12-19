@@ -17,7 +17,11 @@
   {%- set head_title = "AWS SSM Session Manager for Rust and Python · " ~ config.title -%}
   {%- set og_type = "website" -%}
 {%- else -%}
-  {%- set head_title = node_title ~ " · " ~ config.title -%}
+  {%- if page and page.extra.search_title -%}
+    {%- set head_title = page.extra.search_title ~ " · " ~ config.title -%}
+  {%- else -%}
+    {%- set head_title = node_title ~ " · " ~ config.title -%}
+  {%- endif -%}
   {%- set og_type = "article" -%}
 {%- endif -%}
 {%- set og_image = get_url(path="social-card.png") -%}
@@ -27,9 +31,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
-<title>{{ head_title }}</title>
+<title>{% block title %}{{ head_title }}{% endblock title %}</title>
 <meta name="description" content="{{ node_desc }}">
-<link rel="canonical" href="{{ node_url }}">
+{% if page or section %}<link rel="canonical" href="{{ node_url }}">{% endif %}
 
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
@@ -37,13 +41,13 @@
 
 <meta property="og:type" content="{{ og_type }}">
 <meta property="og:site_name" content="{{ config.title }}">
-<meta property="og:title" content="{{ node_title }}">
+<meta property="og:title" content="{{ head_title }}">
 <meta property="og:description" content="{{ node_desc }}">
 <meta property="og:url" content="{{ node_url }}">
 <meta property="og:image" content="{{ og_image }}">
-<meta property="og:image:alt" content="aws-ssm-bridge — the AWS Session Manager protocol as a Rust library">
+<meta property="og:image:alt" content="AWS Session Manager for Rust and Python with cargo and pip install commands">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="{{ node_title }}">
+<meta name="twitter:title" content="{{ head_title }}">
 <meta name="twitter:description" content="{{ node_desc }}">
 <meta name="twitter:image" content="{{ og_image }}">
 
@@ -91,7 +95,7 @@
     },
     {
       "@type": "{% if is_home %}WebPage{% else %}TechArticle{% endif %}",
-      "headline": {{ node_title | json_encode | safe }},
+      "headline": {{ head_title | json_encode | safe }},
       "description": {{ node_desc | json_encode | safe }},
       "url": "{{ node_url }}",
       "isPartOf": { "@type": "WebSite", "url": "{{ config.base_url }}/" }

@@ -1,8 +1,5 @@
-//! A Rust implementation of the AWS Systems Manager Session Manager protocol.
-//!
-//! The official [`session-manager-plugin`] is a CLI binary. This is a library:
-//! open sessions, stream bytes, and forward ports from inside your own async
-//! application, with no subprocess and no plugin to install.
+//! Run commands, open shells and forward TCP ports through AWS Systems Manager
+//! Session Manager from Tokio. No CLI plugin or subprocess is required.
 //!
 //! ```no_run
 //! use aws_ssm_bridge::SessionManager;
@@ -25,7 +22,9 @@
 //!
 //! | Capability | Where |
 //! |---|---|
-//! | Shell and command sessions | [`Session`], [`documents`] |
+//! | Capture or stream a command | [`SessionManager::run_command`], [`SessionManager::stream_command`] |
+//! | Inspect operation and cleanup errors | [`Error::failure`], [`CommandResult`] |
+//! | Shell sessions | [`Session`], [`documents`] |
 //! | TCP port forwarding (smux-multiplexed) | [`PortForwarder`] |
 //! | End-to-end KMS session encryption | [`crypto`] (feature `kms`) |
 //! | Interactive terminal | [`InteractiveShell`] (feature `interactive`) |
@@ -35,10 +34,8 @@
 //!
 //! # Session lifetime
 //!
-//! A [`Session`] is either running or closed, and every way it can end —
-//! [`terminate`](Session::terminate), the agent hanging up, a dead network, a
-//! protocol violation — resolves [`Session::closed`] and records a
-//! [`CloseReason`]. Build on that signal rather than polling:
+//! Await [`Session::closed`] and inspect [`Session::close_reason`] for the first
+//! cause of shutdown.
 //!
 //! ```no_run
 //! # use std::sync::Arc;
@@ -55,10 +52,8 @@
 //!
 //! # Ordering and delivery
 //!
-//! The protocol layer handles sequencing, acknowledgement, retransmission and
-//! reordering, so [`Session::send`] and [`Session::output`] behave like an
-//! ordered, lossless byte stream. Message boundaries are an artefact of chunking
-//! and carry no meaning.
+//! Output is ordered. Chunks can split lines or UTF-8 characters. Check
+//! [`OutputStream::lagged`] at EOF to detect eviction of a slow reader.
 //!
 //! # Feature flags
 //!
@@ -72,17 +67,10 @@
 //! Without `kms`, a session whose account requires encrypted sessions fails the
 //! handshake with an explicit error rather than downgrading to plaintext.
 //!
-//! `extension-module` is separate from `python` because it leaves the CPython
-//! symbols for the interpreter to resolve at load time: correct for a wheel,
-//! fatal for a test binary. `--all-features` therefore does not link; name the
-//! features you want.
+//! Use `cargo test --features python` for linked Python tests. Maturin enables
+//! `extension-module` when building a wheel.
 //!
-//! # Not affiliated with AWS
-//!
-//! This is an independent implementation, not endorsed by or sponsored by
-//! Amazon Web Services, Inc.
-//!
-//! [`session-manager-plugin`]: https://github.com/aws/session-manager-plugin
+//! This project is independent of AWS.
 
 // ---------------------------------------------------------------------------
 // Modules

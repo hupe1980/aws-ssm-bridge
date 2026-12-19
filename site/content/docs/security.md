@@ -2,6 +2,9 @@
 title = "Security"
 description = "How aws-ssm-bridge handles AWS credentials, validates endpoints, checks message integrity, enforces KMS encryption and limits memory."
 weight = 4
+
+[extra]
+search_title = "SSM permissions, endpoint checks and KMS"
 +++
 
 ## Trust boundaries
@@ -32,8 +35,7 @@ Presigned URLs and broker attachments skip ambient signing. See
 
 ## Endpoint validation
 
-The data channel refuses to connect anywhere that is not an AWS SSM messages
-endpoint:
+By default, the data channel accepts these AWS SSM Messages endpoint forms.
 
 ```text
 wss://ssmmessages.<region>.amazonaws.com/…
@@ -42,15 +44,8 @@ wss://ssmmessages.<region>.amazonaws.com.cn/…
 wss://vpce-….ssmmessages.<region>.vpce.amazonaws.com/…     ← PrivateLink
 ```
 
-The check requires a whole DNS label to be the service name, so
-`evil-ssmmessages.amazonaws.com` and `ssmmessages.attacker.com` are both
-rejected, while the PrivateLink form — where the service name sits in a middle
-label — still works.
-
-This is defence in depth, not a primary control: the URL comes from an
-SDK-authenticated API response. It exists so that a tampered or replayed
-`StartSession` response cannot redirect the session token to a host of the
-attacker's choosing.
+The service name must occupy a full DNS label in an approved hostname.
+The client rejects lookalike domains before sending the token.
 
 Production URLs require WSS on port 443 without user information or fragments.
 `EndpointPolicy::AllowAny` disables the origin check and ambient upgrade signing.
@@ -58,25 +53,9 @@ It still sends the supplied token. Use synthetic credentials and local peers onl
 
 ## Message integrity
 
-`PayloadDigest` is a SHA-256 over the payload as it appears on the wire. This
-implementation **verifies it and rejects mismatches**, matching
-`ClientMessage.Validate()` in the reference plugin.
-
-A message whose digest does not match is a message that cannot be trusted.
-Delivering it anyway would put corrupt bytes into a terminal or a forwarded TCP
-connection, where they are indistinguishable from something the remote actually
-sent.
-
-> [!WARNING]
-> The digest covers **the payload only**. A corrupted timestamp, sequence number,
-> flag or message ID is not detectable at this layer — the wire format has no
-> header checksum. This is a data-integrity check against corruption, not an
-> authenticity mechanism; authenticity comes from TLS and the session token.
-
-Two exemptions, both from the reference implementation: a zero-length payload has
-no digest to check, and `start_publication` / `pause_publication` skip validation
-entirely.
-
+The client verifies the SHA-256 digest of nonempty payloads before delivery.
+The digest excludes the header. TLS provides transport authentication.
+Empty payloads and publication controls are exempt from digest checks.
 
 ## Session encryption
 
@@ -136,42 +115,18 @@ cargo fuzz run fuzz_acknowledge       # acknowledgement payloads
 cargo fuzz run fuzz_smux              # multiplexed stream frames
 ```
 
-The bar is: arbitrary bytes in, `Result` out, never a panic. A panic in a network
-parser is a remotely triggerable denial of service.
+## Security boundaries
 
-
-## What this does not protect against
-
-Stated plainly, because a security page that only lists wins is not useful.
-
-- **A compromised target.** If the instance is owned, the session gives it a
-  channel to you. Session encryption protects the transport, not the peer.
-- **Over-broad IAM.** `ssm:StartSession` on `*` is a remote-shell grant to your
-  whole fleet. Scope it, and use session-document conditions.
-- **A malicious local process.** Anything running as your user can read the
-  token from memory or hijack the terminal.
-- **Header tampering by a TLS-terminating middlebox.** Only the payload is
-  digest-covered; the transport is trusted for the rest.
-- **A wedged agent that still answers pings.** Liveness detection catches a dead
-  network, not a hung process whose WebSocket library is still responsive — the
-  same limitation as TCP keepalive.
-- **Traffic analysis.** Sizes and timings of encrypted payloads are visible to
-  the gateway.
-
+Session encryption cannot protect against a compromised target or local
+process. The gateway can observe traffic timing and sizes. A responsive
+WebSocket does not prove that the remote application is making progress.
 
 ## Deployment checks
 
-- Scope `ssm:StartSession` to specific targets and documents, not `*`.
-- Enable session logging to S3 or CloudWatch for an audit trail.
-- Turn on "Encrypt session data" in Session Manager preferences, and grant
-      `kms:GenerateDataKey` to callers and `kms:Decrypt` to instance profiles.
-- Pass a `reason` when starting sessions — it lands in CloudTrail.
-- Use VPC endpoints so session traffic never leaves your VPC.
-- Bind port forwarders to `127.0.0.1`, never `0.0.0.0`, unless you mean to
-      share the tunnel with your whole network.
-- Keep dependencies current: `cargo audit`, `cargo deny check`.
-- Alert on `ssm_sessions_ended_total` climbing without matching starts.
-
+- Limit `ssm:StartSession` to the required targets and documents.
+- Use CloudTrail for API activity. [Session logging](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-logging.html) excludes SSH and port forwarding.
+- For KMS encryption, grant `kms:GenerateDataKey` to callers and `kms:Decrypt` to the managed node.
+- Bind forwarding listeners to loopback unless other hosts need access.
 
 ## Reporting a vulnerability
 

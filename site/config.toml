@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/aws-ssm-bridge"
 title = "aws-ssm-bridge"
-description = "Run commands, stream shells and forward TCP ports through AWS SSM Session Manager in Rust or Python. Connect from Tokio or asyncio without a CLI plugin."
+description = "Stream command output, open shells and forward TCP ports through AWS SSM Session Manager in Rust or Python. Connect from Tokio or asyncio without a CLI plugin."
 
 compile_sass = true
 build_search_index = true

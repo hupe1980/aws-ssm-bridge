@@ -1,7 +1,10 @@
 +++
 title = "Getting started"
-description = "Install aws-ssm-bridge, resolve AWS credentials, open your first Session Manager session, forward a port, and understand every CloseReason."
+description = "Run AWS SSM commands in Rust, stream output, forward TCP ports and troubleshoot IAM or session errors with aws-ssm-bridge."
 weight = 1
+
+[extra]
+search_title = "AWS SSM commands and tunnels in Rust"
 +++
 
 ## Prerequisites
@@ -270,10 +273,10 @@ tracing_subscriber::fmt()
 corrupt the display.
 
 
+## Reading diagnostic counters
+
 The `ssm_command_first_byte_seconds` histogram measures time from capture
 invocation to the first data chunk. Silent commands contribute no sample.
-
-## Reading diagnostic counters
 
 | Counter | Next check |
 |---|---|
@@ -284,12 +287,12 @@ invocation to the first data chunk. Silent commands contribute no sample.
 
 ## Troubleshooting
 
-| Symptom | Cause |
+| Symptom | What to check |
 |:---|:---|
 | `TargetNotConnected` | The SSM agent is not running, or the instance has no route to the SSM endpoints |
 | `AccessDeniedException` | Missing `ssm:StartSession`, or a session-document condition in the policy |
-| `wait_ready` times out | The agent connected but never became ready. When the session negotiates a handshake — port forwarding, or any encrypted session — this is usually KMS; check the logs for the `KMSEncryption` action. A plain shell negotiates none, so a timeout there means no output ever arrived |
-| `not an AWS SSM messages endpoint` | The stream URL was not an AWS host. Set `endpoint_policy` to `AllowAny` only if you are deliberately testing against a mock |
-| `PortForwarder needs a port-forwarding session` | The session was started without a forwarding document |
-| Nothing arrives after sending | Check readiness, carriage return, `lagged()`, and the session close reason |
-| `reason must not be empty` | An optional flag was plumbed through as `""`. Leave `reason` unset instead — the API rejects an empty one |
+| `wait_ready` times out | Check agent connectivity, handshake progress and KMS grants. A legacy shell can wait for its first output. |
+| Endpoint policy rejection | Verify region, service hostname and PrivateLink DNS. Keep the default policy for AWS connections. |
+| `PortForwarder needs a port-forwarding session` | Start a session with a forwarding document. |
+| Nothing arrives after sending | Check readiness, carriage return, `lagged()` and the session close reason. |
+| `reason must not be empty` | Omit `reason` if you have no reason to supply. |

@@ -2,11 +2,14 @@
 title = "Performance"
 description = "Measure local goodput, probe latency, memory and reader isolation before changing session limits."
 weight = 6
+
+[extra]
+search_title = "Measure SSM latency, throughput and memory"
 +++
 
 ## Command latency
 
-Measure setup, first output and cleanup against the local gateway.
+Measure time to first output and end-to-end goodput against a local gateway.
 
 ```sh
 cargo test --release --locked --test performance command_capture -- --ignored --nocapture
@@ -15,6 +18,7 @@ cargo test --release --locked --test performance command_capture -- --ignored --
 The `COMMAND` line reports p95 time to first data in nanoseconds and payload
 bytes per second over 1,000 complete 4 KiB captures. To test bounded streaming
 separately, run `cargo test --test command streaming_128_mib -- --ignored`.
+Space repeated batches to allow local TCP ports to become available again.
 
 ## Forwarding under load
 

@@ -8,13 +8,13 @@
     <p class="eyebrow">Rust · Python · MIT or Apache-2.0</p>
     <h1>AWS Session Manager<br>for Rust and Python</h1>
     <p class="hero-sub">
-      Run commands, stream shell output and forward TCP ports from Tokio or
-      asyncio. Connect directly to AWS Systems Manager without a CLI plugin.
+      aws-ssm-bridge connects Tokio and asyncio apps to AWS Systems Manager (SSM).
+      Stream command output, open shells and forward TCP ports without a CLI plugin.
     </p>
 
     <div class="cta">
       <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
-      <a class="btn" href="{{ config.extra.repo }}">View on GitHub</a>
+      <a class="btn" href="{{ get_url(path='@/docs/python.md') }}">Python guide</a>
     </div>
 
     <div class="install">
@@ -49,12 +49,14 @@
   <h2>Session features</h2>
   <div class="grid">
     <div class="card">
-      <h3>Shell &amp; command sessions</h3>
-      <p>Capture bytes, exit status and cleanup errors. Set a deadline and an output limit per command.</p>
+      <h3>Command output</h3>
+      <p>Capture a bounded result or stream stdout and stderr.
+        <a href="{{ get_url(path='@/docs/getting-started.md#stream-command-output-in-rust') }}">Rust example</a> ·
+        <a href="{{ get_url(path='@/docs/python.md#stream-command-output-in-python') }}">Python example</a></p>
     </div>
     <div class="card">
       <h3>Port forwarding</h3>
-      <p>Share a WebSocket across TCP connections. Slow readers have bounded queues and observable eviction.</p>
+      <p>Forward multiple connections through one tunnel. A generation change tells you when to reconnect clients.</p>
     </div>
     <div class="card">
       <h3>KMS session encryption</h3>
@@ -79,11 +81,11 @@
   <div class="split">
     <div>
       <h2>How do I detect a disconnect?</h2>
-      <p>Await <code>session.closed()</code> and check <code>close_reason()</code>.
-        A network timeout, remote exit and local shutdown each have a distinct reason.</p>
-      <p>For a one-shot command, check <code>success</code>. Empty output can
-        mean success. Missing exit status means the result is unknown.</p>
-      <p><a class="arrow" href="{{ get_url(path='@/docs/architecture.md') }}">How it is put together</a></p>
+      <p>In Rust, await <code>session.closed()</code> and check <code>session.close_reason()</code>.
+        In Python, await <code>session.wait_closed()</code> and read <code>session.close_reason</code>.</p>
+      <h3>Can a silent command succeed?</h3>
+      <p>Yes. Success requires complete output, exit code zero and successful cleanup.
+        Check <code>result.success()</code> in Rust or <code>result.success</code> in Python.</p>
     </div>
     <div>
 {{ ("```rust\n" ~ load_data(path="snippets/closed.rs", format="plain") ~ "```") | markdown | safe }}
@@ -104,15 +106,15 @@
   <div class="grid grid-3">
     <a class="card link-card" href="{{ get_url(path='@/docs/getting-started.md') }}">
       <h3>Getting started</h3>
-      <p>Credentials, your first session, port forwarding, and the errors you will actually hit.</p>
+      <p>Set up credentials, run a command and troubleshoot access.</p>
     </a>
     <a class="card link-card" href="{{ get_url(path='@/docs/protocol.md') }}">
       <h3>Wire protocol</h3>
-      <p>What travels between a client and the SSM agent, and the traps that make a session hang silently.</p>
+      <p>Inspect frames, acknowledgements and session recovery.</p>
     </a>
     <a class="card link-card" href="{{ get_url(path='@/docs/python.md') }}">
       <h3>Python API</h3>
-      <p>The full async surface, with type stubs, context managers and fan-out patterns.</p>
+      <p>Use async iterators, context managers and typed results.</p>
     </a>
   </div>
 </section>

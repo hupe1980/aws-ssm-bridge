@@ -1,6 +1,6 @@
 # Fuzz targets
 
-Coverage-guided fuzzing for everything that parses data from the network.
+Run the network parser targets with cargo-fuzz.
 
 ```sh
 cargo install cargo-fuzz
@@ -17,5 +17,4 @@ cargo fuzz run fuzz_smux
 | `fuzz_handshake` | The agent's handshake JSON, which is parsed before any session state exists. |
 | `fuzz_acknowledge` | Acknowledgement payloads, which drive the retransmission buffer. |
 
-A panic in any of these is a remotely triggerable denial of service, so the bar
-is: arbitrary bytes in, `Result` out, never a panic.
+Each parser must accept or reject arbitrary input without panicking.

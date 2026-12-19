@@ -70,6 +70,7 @@ Run `cargo test --release --locked --test performance command_capture -- --ignor
 Each process checks 1,000 loopback captures of 4 KiB, explicit status and one
 release per session. The two values after `COMMAND` are p95 first byte in
 nanoseconds and total payload bytes per second including setup and cleanup.
+Each batch opens 1,000 sessions. Space repeated batches to limit TCP port churn.
 Use identical fixtures and the `ssm_command_first_byte_seconds` histogram in
 both builds. Alternate build order over five pairs on an idle host. Reject
 runs with a missing sample or incorrect bytes. Treat variation above 10% as

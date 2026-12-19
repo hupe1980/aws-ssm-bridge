@@ -1,7 +1,10 @@
 +++
 title = "Python"
-description = "The async Python API for AWS Session Manager: SessionManager, Session, output streaming, port forwarding, interactive shells, errors and type stubs."
+description = "Use asyncio to run AWS SSM commands, stream stdout and stderr, open shells and manage port forwarding with Python context managers."
 weight = 5
+
+[extra]
+search_title = "AWS Session Manager in Python with asyncio"
 +++
 
 ## Install
@@ -16,10 +19,8 @@ Grant `ssm:StartSession` for the target and requested document, and
 `ssm:TerminateSession` for your sessions. Replace the sample ID with a managed
 node in your configured region.
 
-Use GIL-enabled CPython for the `abi3` wheel. Free-threaded builds require a
-different ABI. Recovery, fleet admission and buffer accounting are currently
-Rust APIs. A Python session context waits for readiness on entry and attempts
-termination on exit. Use `async with` to cover errors in the body.
+Use GIL-enabled CPython for the `abi3` wheel. Python supports reconnecting
+tunnels. Shell recovery, fleet admission and queue accounting are Rust APIs.
 
 ## Quick start
 
@@ -86,8 +87,7 @@ also runs between reads. Check the summary even when the exit code is zero.
 
 ## `SessionManager`
 
-Build one and reuse it — the SSM client owns a connection pool and a credential
-cache, both worth sharing.
+Reuse one manager to share its connection pool and credential cache.
 
 ```python
 manager = await SessionManager.new()                      # ambient region
@@ -97,6 +97,7 @@ manager = await SessionManager.new(region="us-east-1")    # pinned
 | Method | Purpose |
 |:---|:---|
 | `run_command(target, command, *, timeout=30.0, max_bytes=8388608, require_encryption=False, document_name=None)` | One bounded command |
+| `stream_command(target, command, *, timeout=30.0, require_encryption=False, document_name=None)` | Ordered byte chunks and a final summary |
 | `start_session(target, document_name=None, parameters=None, reason=None, ready_timeout=30.0, *, require_encryption=False)` | Shell, or any document |
 | `start_port_forward(target, remote_port, reason=None, *, require_encryption=False)` | Forward a port on the instance |
 | `start_remote_port_forward(target, host, remote_port, reason=None, *, require_encryption=False)` | Forward through the instance |
@@ -109,12 +110,9 @@ ARN.
 ## `Session`
 
 ```python
-session = await manager.start_session("i-0123456789abcdef0")
-
-await session.wait_ready()
-await session.send(b"df -h\r")
-await session.send_terminal_size(120, 40)
-await session.terminate()
+async with await manager.start_session("i-0123456789abcdef0") as session:
+    await session.send_terminal_size(120, 40)
+    await session.send(b"df -h\r")
 ```
 
 | Property | |
@@ -130,44 +128,21 @@ await session.terminate()
 
 ### Reading output
 
-The first iterator includes bounded output from opening. Later readers see new
-bytes only. An evicted reader raises `SsmClosedError`.
+The session context waits for readiness and attempts termination on exit.
+The first iterator includes buffered startup bytes. An evicted reader raises
+`SsmClosedError`. Shell output continues until the session ends.
 
 ```python
-stream = session.output()
-await session.send(b"ls -la\r")
+import sys
 
-async for chunk in stream:
-    print(chunk.decode(errors="replace"), end="")
-```
-
-A shell never closes its output, so that loop runs until the session ends. For
-request/response, bound it:
-
-```python
-async def drain():
+async with await manager.start_session(target) as session:
+    stream = session.output()
+    await session.send(b"pwd\rexit\r")
     async for chunk in stream:
-        print(chunk.decode(errors="replace"), end="")
-
-try:
-    await asyncio.wait_for(drain(), timeout=3.0)
-except asyncio.TimeoutError:
-    pass
+        sys.stdout.buffer.write(chunk)
 ```
 
-Or use `AWS-StartNonInteractiveCommand`, which ends its own session:
-
-```python
-session = await manager.start_session(
-    "i-0123456789abcdef0",
-    document_name="AWS-StartNonInteractiveCommand",
-    parameters={"command": ["systemctl is-active nginx"]},
-)
-await session.wait_ready()
-await session.wait_closed()
-print("exit code:", session.exit_code)
-```
-
+For one command with an exit status, use `run_command` or `stream_command`.
 
 ## Port forwarding
 
@@ -195,30 +170,16 @@ release raises. The listener never replays database requests.
 from aws_ssm_bridge import PortForwarder, SessionManager
 
 manager = await SessionManager.new()
-session = await manager.start_port_forward("i-0123456789abcdef0", 5432)
-
-# Bind first: a port conflict then fails immediately, and port 0 resolves to a
-# real port you can print.
 forwarder = await PortForwarder.bind("127.0.0.1:15432")
-print(f"psql -h 127.0.0.1 -p {forwarder.port}")
-
-try:
-    await forwarder.forward(session)      # runs until the session ends
-finally:
-    await session.terminate()
+async with await manager.start_port_forward(target, 5432) as session:
+    print(f"psql -h 127.0.0.1 -p {forwarder.port}")
+    await forwarder.forward(session)
 ```
 
-Reaching a third host through the instance:
-
-```python
-session = await manager.start_remote_port_forward(
-    "i-0123456789abcdef0", "db.cluster-abc.eu-central-1.rds.amazonaws.com", 5432
-)
-```
-
-Call `forwarder.stop()` from a signal handler or another task to release the
-port. A `PortForwarder` is single-use; bind a new one to forward again.
-
+Bind before starting a session so a port conflict fails locally. For a database
+behind the node, use `manager.start_remote_port_forward(target, host, 5432)`.
+Call `forwarder.stop()` from another task and await the forwarding task before
+reusing the address.
 
 ## Interactive shell
 
@@ -299,44 +260,9 @@ results = await asyncio.gather(*(run_on(t) for t in targets), return_exceptions=
 
 ## Signals and the event loop
 
-Forwarding the local terminal size means handling `SIGWINCH`. Install the handler
-with **`loop.add_signal_handler`**, not `signal.signal`:
-
-```python
-import asyncio, os, signal
-
-async def track_terminal_size(session):
-    loop = asyncio.get_running_loop()
-    sizes = asyncio.Queue()
-    loop.add_signal_handler(signal.SIGWINCH, lambda: sizes.put_nowait(os.get_terminal_size()))
-
-    while True:
-        size = await sizes.get()
-        await session.send_terminal_size(size.columns, size.lines)
-```
-
-With `signal.signal`, the handler runs but the coroutine waiting on the queue
-does not wake: `Queue.put_nowait` resumes its waiter through `loop.call_soon`,
-which does not write to the loop's self-pipe. The loop stays blocked in
-`select()` until something unrelated wakes it — in a session, the next chunk of
-output. The symptom is a resize that applies only when the remote next prints.
-`add_signal_handler` installs a wakeup file descriptor, so the signal itself
-breaks the `select()`.
-
-If you must keep `signal.signal`, wake the loop explicitly:
-
-```python
-signal.signal(
-    signal.SIGWINCH,
-    lambda *_: loop.call_soon_threadsafe(sizes.put_nowait, os.get_terminal_size()),
-)
-```
-
-`add_signal_handler` is Unix-only, which is no loss — `SIGWINCH` is too.
-
-**Resizes queue behind pending data.** `send` and `send_terminal_size` share one
-ordered command channel, and a large `send` is split into `payload_chunk_size`
-messages, so a resize issued during a bulk transfer is delivered after it.
+On Unix, register `SIGWINCH` with `loop.add_signal_handler` so terminal
+resizes wake the asyncio loop. Remove the handler on exit. Terminal sizes
+and input share an ordered queue, so resizes wait behind pending writes.
 
 ## Logging
 

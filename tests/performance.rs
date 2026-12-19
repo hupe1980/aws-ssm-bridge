@@ -200,7 +200,7 @@ async fn command_capture() {
     assert!(metrics::register(Box::new(Probe(sample.clone()))).is_ok());
 
     let mut elapsed = Duration::ZERO;
-    for _ in 0..1000 {
+    for sample_index in 1..=1000 {
         let config = SessionConfig {
             endpoint_policy: EndpointPolicy::AllowAny,
             ..SessionConfig::new("mock")
@@ -212,7 +212,10 @@ async fn command_capture() {
             .await
             .unwrap();
         elapsed += now.elapsed();
-        assert!(result.success());
+        assert!(
+            result.success(),
+            "capture failed at sample {sample_index}: {result:?}"
+        );
         assert_eq!(result.output.as_ref(), PAYLOAD);
     }
     let calls = api.calls().await;

@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "aws-ssm-bridge"
 dynamic = ["version"]
-description = "Async AWS SSM Session Manager client for Python with command capture, shell sessions and TCP port forwarding"
+description = "Async AWS SSM Session Manager client for Python with command streaming, interactive shells and TCP port forwarding"
 authors = [{ name = "hupe1980" }]
 readme = "README.md"
 requires-python = ">=3.8"
@@ -23,6 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Rust",
     "Topic :: System :: Systems Administration",
     "Topic :: Software Development :: Libraries",
@@ -35,12 +36,6 @@ Repository = "https://github.com/hupe1980/aws-ssm-bridge"
 Documentation = "https://hupe1980.github.io/aws-ssm-bridge/docs/python/"
 
 [tool.maturin]
-# The `interactive` and `kms` features are on by default in Cargo.toml, so the
-# wheel ships the terminal handling and session encryption too.
-#
-# `extension-module` is what makes this a loadable module rather than something
-# linked against libpython; it is deliberately not implied by `python`, so that
-# `cargo test --features python` still links.
 features = ["python", "extension-module"]
 python-source = "python"
 module-name = "aws_ssm_bridge._internal"

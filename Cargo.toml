@@ -2,15 +2,13 @@
 name = "aws-ssm-bridge"
 version = "0.7.0"
 edition = "2021"
-# Set by the AWS SDK, not by this crate's own code: aws-config and the
-# aws-sdk-* crates declare 1.94.1, and aws-sigv4 pulls in a `digest` whose
-# manifest needs edition2024. Verify with `just msrv` before lowering it.
+# Minimum Rust version required by the locked AWS SDK.
 rust-version = "1.94.1"
 authors = ["hupe1980"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/aws-ssm-bridge"
 homepage = "https://hupe1980.github.io/aws-ssm-bridge/"
-description = "Async AWS SSM Session Manager client for Rust with command capture, shell sessions and TCP port forwarding"
+description = "Async AWS SSM Session Manager client for Rust with command streaming, interactive shells and TCP port forwarding"
 keywords = ["aws", "ssm", "session-manager", "port-forwarding", "async"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"

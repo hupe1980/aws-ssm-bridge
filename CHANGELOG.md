@@ -1,39 +1,32 @@
 # Changelog
 
-All notable changes to this project are documented here.
-
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
-this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-While the version stays below `1.0.0`, a minor bump may contain breaking changes.
+Before 1.0, minor versions may include breaking changes.
 
 ## [0.7.0] — 2026-12-19
 
 ### Breaking changes
 
-- Rust `Error::Aws` includes the operation. Command diagnostics use `Failure` fields. Forwarder subscriptions return `ForwardSnapshot` with state, generation, address and release outcome.
-- Rust session, pool and recovery configs have new fields. Use constructors or struct update syntax with defaults. Match `PoolStats` with `..`. A shared pacer removes the unwind-safety guarantees of `PoolConfig`.
-- Handle `NegotiatedSessionType::NonInteractiveCommands` in exhaustive matches. The numeric value of `Port` changed. Use the named variant.
 - Python `run_command` returns a `CommandResult`. Check `success` before decoding `output`.
-- Recovery defaults to resuming the original session. Set `allow_replacement` only if a fresh process is safe.
-- Pool shutdown reports cleanup errors. Use `pool.shutdown().await?` and handle failed releases.
-- Production connections enforce endpoint, signing and session type checks. Use `attach_with_kms` for brokered sessions that require encryption.
+- Rust session, pool and recovery configs have new fields. Use constructors or struct update syntax. Match `PoolStats` and `Error::Aws` with `..`. `PoolConfig` no longer guarantees unwind safety.
+- Handle `NegotiatedSessionType::NonInteractiveCommands` in exhaustive matches. Use the named `Port` variant because its numeric value changed.
+- Recovery defaults to resuming the original session. Enable `allow_replacement` only when a new process is safe.
+- `PortForwarder::subscribe` returns a `ForwardSnapshot`. Handle cleanup failures from `pool.shutdown().await?`.
+- Managed connections enforce endpoint, signing and session type checks. Use `attach_with_kms` for encrypted broker sessions.
 
 ### Added
 
-- Rust and Python command streams preserve channel labels and report delivered bytes. Python `forward_port` scopes a reconnecting listener to an async context.
-- Choose either MIT or Apache-2.0 for the Rust crate and Python package.
-- Rust and Python command capture with explicit document selection, a deadline, byte limit, exit status and cleanup result.
-- Recovery status subscriptions, stable listeners across tunnel replacement, shared fleet start pacing and explicit pool reaping.
-- Session byte accounting, slow-reader isolation and local performance comparisons.
+- Rust and Python support bounded command capture, labeled streaming, exit status and structured failure details.
+- Tunnel generations expose route changes. Python `forward_port` manages listener lifetime.
+- Shared fleet pacing, session byte budgets, slow-reader isolation and local benchmarks.
+- Choice of MIT or Apache-2.0 for both packages.
 
 ### Fixed
 
-- A cancelled start now releases a session ID received before the request deadline. Startup logs omit the target and session ID.
-- Disable SDK retries on non-idempotent session starts.
-- Request separate output and status on the AWS command document. Recognize already-ended sessions during cleanup after a remote close.
-- Resume idle shells even when the gateway sends no new publication signal.
-- Read the SSM agent’s `EXIT_CODE: N` status frame. Reject conflicting statuses, sequence gaps and abnormal closes.
-- Preserve early output and release ownership across disconnects. Count buffered retransmissions once.
+- Disable SDK retries on session starts and release late session IDs after cancellation.
+- Request separate output on the managed command document. Read exit codes only from status frames. Treat gaps and abnormal closes as interruptions.
+- Preserve early output and resume idle shells after a transport probe.
+- Recognize a retired session after remote close. Keep other cleanup failures visible.
+- Omit target and session identifiers from startup logs.
 
 ## [0.6.0] — 2026-09-19
 

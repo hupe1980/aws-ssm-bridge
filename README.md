@@ -1,8 +1,8 @@
 # aws-ssm-bridge
 
-Run commands, open shells and forward TCP ports through AWS Systems Manager
-Session Manager from Rust or Python. The client runs inside Tokio or asyncio
-without spawning the AWS CLI or installing `session-manager-plugin`.
+Run commands, stream stdout and stderr, open shells and forward TCP ports
+through AWS Systems Manager Session Manager. Use Tokio in Rust or asyncio
+in Python. No AWS CLI or Session Manager plugin is required.
 
 [Getting started](https://hupe1980.github.io/aws-ssm-bridge/docs/getting-started/) · [Rust API](https://docs.rs/aws-ssm-bridge) · [Python API](https://hupe1980.github.io/aws-ssm-bridge/docs/python/) · [Security](https://hupe1980.github.io/aws-ssm-bridge/docs/security/)
 
@@ -117,17 +117,12 @@ use `cargo test --features python` without `extension-module`.
 
 ## Development
 
-Run `just check` for Rust checks and `just site` to preview the docs.
-Use `just release-check` before tagging. The tag must match the Cargo version.
-GitHub Actions uses trusted publishing for both registries. The crates.io
-identity is bound to `release.yml` and the `crates-io` environment.
+Run `just check` for Rust checks, `just site` for a local preview and
+`just release-check` before tagging. Both registries use trusted publishing.
 
-## Testing recovery
-
-On a disposable POSIX managed node, the smoke test exercises signed sessions,
-port forwarding and concurrent shells. The recovery test interrupts one
-session three times and verifies the same shell state after each resume. It requires start, resume and terminate access.
-Run it only with an authorized test profile. The default tests stay offline.
+Use a disposable POSIX node for live tests. The recovery test interrupts
+one shell three times and checks that its state survives. Grant start,
+resume and terminate access to the test profile.
 
 ```sh
 SSM_TARGET=i-… just live-smoke
