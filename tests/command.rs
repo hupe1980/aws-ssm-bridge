@@ -396,6 +396,42 @@ async fn stream_stops_on_loss_early_finish_and_idle_deadline() {
 }
 
 #[tokio::test]
+async fn transient_release_after_timeout_never_replays() {
+    use common::ssm_api::Resumable;
+    let gateway = MockGateway::start(Behaviour::Command(b"partial", None, true)).await;
+    let api = MockSsmApi::with_resume(gateway.url(), Resumable::ThrottleRelease).await;
+    // Isolate the bridge decision from SDK retries of TerminateSession.
+    let sdk = sdk_config(&api)
+        .to_builder()
+        .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+        .build();
+    let result = SessionManager::from_conf(&sdk)
+        .run_command_with(
+            config(),
+            "test",
+            CommandOptions {
+                timeout: Duration::from_secs(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.output.as_ref(), b"partial");
+    assert_eq!(result.outcome, CommandOutcome::TimedOut);
+    assert!(!result.success());
+    let cause = result.failure.unwrap();
+    assert_eq!((cause.operation, cause.class), ("capture", "timeout"));
+    let cleanup = cause.cleanup.unwrap();
+    assert_eq!(
+        (cleanup.operation, cleanup.class),
+        ("terminate", "transient")
+    );
+    let calls = api.calls().await;
+    assert_eq!(calls.attempts, 1);
+    assert_eq!(calls.started, calls.terminated);
+}
+
+#[tokio::test]
 #[ignore = "128 MiB loopback"]
 async fn streaming_128_mib() {
     let gateway = MockGateway::start(Behaviour::LargeCommand).await;
