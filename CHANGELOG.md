@@ -19,6 +19,7 @@ While the version stays below `1.0.0`, a minor bump may contain breaking changes
 
 ### Added
 
+- Choose either MIT or Apache-2.0 for the Rust crate and Python package.
 - Rust and Python command capture with explicit document selection, a deadline, byte limit, exit status and cleanup result.
 - Recovery status subscriptions, stable listeners across tunnel replacement, shared fleet start pacing and explicit pool reaping.
 - Session byte accounting, slow-reader isolation and local performance comparisons.

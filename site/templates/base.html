@@ -80,7 +80,7 @@
         { "@type": "ComputerLanguage", "name": "Rust" },
         { "@type": "ComputerLanguage", "name": "Python" }
       ],
-      "license": "https://opensource.org/licenses/MIT",
+      "license": "MIT OR Apache-2.0",
       "author": { "@type": "Person", "name": "{{ config.extra.author }}" },
       "url": "{{ config.base_url }}/"
     },
@@ -139,9 +139,10 @@
 <footer class="footer">
   <div class="footer-inner">
     <p>
-      <strong>aws-ssm-bridge</strong> — MIT licensed. An independent
-      implementation, not affiliated with, endorsed by, or sponsored by
-      Amazon Web Services, Inc.
+      <strong>aws-ssm-bridge</strong> · Choose
+      <a href="{{ config.extra.repo }}/blob/main/LICENSE-MIT">MIT</a> or
+      <a href="{{ config.extra.repo }}/blob/main/LICENSE-APACHE">Apache-2.0</a>.
+      Independent project, unaffiliated with AWS.
     </p>
     <nav aria-label="Footer">
       <a href="{{ config.extra.repo }}">GitHub</a>

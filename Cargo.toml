@@ -7,14 +7,24 @@ edition = "2021"
 # manifest needs edition2024. Verify with `just msrv` before lowering it.
 rust-version = "1.94.1"
 authors = ["hupe1980"]
-license = "MIT"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/aws-ssm-bridge"
 homepage = "https://hupe1980.github.io/aws-ssm-bridge/"
 description = "Async AWS SSM Session Manager client for Rust with command capture, shell sessions and TCP port forwarding"
 keywords = ["aws", "ssm", "session-manager", "port-forwarding", "async"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
-exclude = ["/.github", "/site", "/python_examples"]
+include = [
+    "/src/**/*.rs",
+    "/examples/*.rs",
+    "/tests/**/*.rs",
+    "/benches/*.rs",
+    "/proptest-regressions/*.txt",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
 
 [lib]
 name = "aws_ssm_bridge"

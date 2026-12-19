@@ -131,4 +131,6 @@ SSM_RECOVERY_TARGET=i-… cargo test --locked --lib live_resume_three_times -- -
 
 ## License
 
-[MIT](https://github.com/hupe1980/aws-ssm-bridge/blob/main/LICENSE). Independent project, unaffiliated with AWS.
+Choose [MIT](https://github.com/hupe1980/aws-ssm-bridge/blob/main/LICENSE-MIT)
+or [Apache-2.0](https://github.com/hupe1980/aws-ssm-bridge/blob/main/LICENSE-APACHE).
+This independent project is unaffiliated with AWS.
