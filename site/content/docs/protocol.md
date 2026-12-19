@@ -1,6 +1,6 @@
 +++
 title = "Wire protocol"
-description = "The AWS Session Manager wire format: the 120-byte binary header, MessageId byte order, acknowledgements and retransmission, smux port forwarding, and KMS session encryption."
+description = "AWS Session Manager wire format, binary frames, acknowledgements, retransmission, smux port forwarding and KMS session encryption."
 weight = 3
 +++
 

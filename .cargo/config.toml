@@ -3,7 +3,7 @@
 # These symbols are resolved at runtime when Python loads the extension.
 
 [target.x86_64-apple-darwin]
-rustflags = ["-C", "link-args=-undefined dynamic_lookup"]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
 
 [target.aarch64-apple-darwin]
-rustflags = ["-C", "link-args=-undefined dynamic_lookup"]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]

@@ -14,7 +14,7 @@ description = "Async AWS SSM Session Manager client for Rust with command captur
 keywords = ["aws", "ssm", "session-manager", "port-forwarding", "async"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
-exclude = ["/.github", "/site/public", "/site/templates", "/site/static", "/site/sass", "/site/content", "/python_examples"]
+exclude = ["/.github", "/site", "/python_examples"]
 
 [lib]
 name = "aws_ssm_bridge"
@@ -29,13 +29,7 @@ interactive = ["dep:crossterm"]
 kms = ["dep:aws-sdk-kms", "dep:aes-gcm"]
 # Python bindings via PyO3.
 python = ["dep:pyo3", "dep:pyo3-async-runtimes", "dep:tracing-subscriber"]
-# Link the bindings as a Python extension module rather than against libpython.
-#
-# Split out from `python` on purpose: `extension-module` leaves the CPython
-# symbols to be resolved by the interpreter at load time, which is right for a
-# wheel and fatal for a test binary — `cargo test --features python` would abort
-# with "symbol not found in flat namespace". maturin turns this on (see
-# pyproject.toml); nothing else should.
+# Only maturin enables this. Test binaries need to link against libpython.
 extension-module = ["python", "pyo3/extension-module"]
 
 [dependencies]
@@ -43,14 +37,7 @@ extension-module = ["python", "pyo3/extension-module"]
 tokio = { version = "1.40", features = ["rt", "net", "io-util", "sync", "time", "macros", "signal"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 
-# AWS SDK.
-#
-# `default-features = false` deliberately drops the SDK crates' `rustls`
-# feature, which pulls in aws-smithy-http-client's *legacy* hyper-0.14 stack
-# (rustls 0.21 / rustls-webpki 0.101) alongside the modern one. That older
-# webpki carries unpatched advisories in its 0.101.x series and nothing here
-# uses it: `default-https-client` already provides an HTTPS client on
-# rustls 0.23. See .cargo/audit.toml.
+# Use the modern SDK HTTPS client without the legacy rustls 0.21 stack.
 aws-config = { version = "1.5", default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",

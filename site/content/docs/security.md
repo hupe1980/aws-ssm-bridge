@@ -1,6 +1,6 @@
 +++
 title = "Security"
-description = "The aws-ssm-bridge threat model: credential handling, endpoint validation, message integrity, session encryption, resource limits, and what is explicitly not defended against."
+description = "How aws-ssm-bridge handles AWS credentials, validates endpoints, checks message integrity, enforces KMS encryption and limits memory."
 weight = 4
 +++
 
