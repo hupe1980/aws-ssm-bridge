@@ -482,9 +482,25 @@ pub(crate) async fn connect(
         HandshakeHandler::new()
     };
 
+    // Idle resumed shells may send neither a handshake nor start_publication.
+    // Probe the new socket only when the original negotiation was confirmed.
+    let probe = if shared.confirmed() {
+        let nonce = Bytes::copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        sink.send(Message::Ping(nonce.clone()))
+            .await
+            .map_err(|_| Error::transport("resume probe failed"))?;
+        Some(nonce)
+    } else {
+        None
+    };
     let tasks = vec![
         tokio::spawn(writer_task(sink, writer_rx, Arc::clone(&core))),
-        tokio::spawn(reader_task(source, Arc::clone(&shared), handshake_handler)),
+        tokio::spawn(reader_task(
+            source,
+            Arc::clone(&shared),
+            handshake_handler,
+            probe,
+        )),
         tokio::spawn(command_task(command_rx, Arc::clone(&shared))),
         tokio::spawn(retransmit_task(Arc::clone(&shared))),
         tokio::spawn(heartbeat_task(
@@ -908,7 +924,12 @@ impl ReaderState {
 }
 
 /// Owns the WebSocket stream, decodes messages and routes them.
-async fn reader_task(mut source: WsSource, state: Arc<ChannelState>, handshake: HandshakeHandler) {
+async fn reader_task(
+    mut source: WsSource,
+    state: Arc<ChannelState>,
+    handshake: HandshakeHandler,
+    mut probe: Option<Bytes>,
+) {
     let mut reader = ReaderState {
         handshake,
         stream: Arc::clone(&state.stream),
@@ -940,11 +961,20 @@ async fn reader_task(mut source: WsSource, state: Arc<ChannelState>, handshake: 
                         break CloseReason::Protocol(e.to_string());
                     }
                 };
+                if matches!(
+                    message.message_type,
+                    MessageType::PausePublication | MessageType::StartPublication
+                ) {
+                    probe = None;
+                }
                 if let Err(e) = route(&state, &mut reader, message).await {
                     break CloseReason::Protocol(e.to_string());
                 }
             }
             Some(Ok(Message::Text(text))) => {
+                if matches!(text.trim(), "pause_publication" | "start_publication") {
+                    probe = None;
+                }
                 if let Some(reason) = handle_text(&state, text.as_str()) {
                     break reason;
                 }
@@ -972,6 +1002,10 @@ async fn reader_task(mut source: WsSource, state: Arc<ChannelState>, handshake: 
                         (!reason.is_empty()).then_some(reason)
                     }),
                 };
+            }
+            Some(Ok(Message::Pong(data))) if probe.as_ref() == Some(&data) => {
+                probe = None;
+                state.resume_publication();
             }
             // tungstenite answers pings itself; nothing to do beyond the
             // liveness update already recorded above.

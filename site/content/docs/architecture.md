@@ -211,7 +211,12 @@ deliberately ended.
 The first wrapper reader is reserved before the pump starts. Later readers get
 new bytes only. The wrapper has a separate bounded fan-out. A replacement or
 resume must reach send readiness inside the recovery budget before observers
-see its generation. `subscribe_status()` exposes the latest snapshot, while
+see its generation. For an idle, previously negotiated session, a matching
+WebSocket pong confirms the new transport if the gateway sends no publication
+signal. A pause takes precedence. Verify shell continuity with a fresh reply
+from the application.
+
+`subscribe_status()` exposes the latest snapshot, while
 `events()` is a broadcast for callers interested in transitions. First output
 and usable application state are separate observations.
 

@@ -273,7 +273,8 @@ impl SsmDocument for InteractiveCommand {
 /// `AWS-StartNonInteractiveCommand` — run a command with no pty.
 ///
 /// The command's output streams back and the session ends when it exits; read
-/// the status from [`Session::exit_code`].
+/// the agent-reported status from [`Session::exit_code`]. The document
+/// requests separate output frames so the agent can send a status.
 ///
 /// [`Session::exit_code`]: crate::Session::exit_code
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,7 +303,10 @@ impl SsmDocument for NonInteractiveCommand {
         SessionType::StandardStream
     }
     fn parameters(&self) -> HashMap<String, Vec<String>> {
-        params([("command", self.command.clone())])
+        params([
+            ("command", self.command.clone()),
+            ("separateOutputStream", "true".into()),
+        ])
     }
 }
 
@@ -368,6 +372,10 @@ mod tests {
         assert_eq!(
             NonInteractiveCommand::new("uname -a").parameters()["command"],
             vec!["uname -a".to_string()]
+        );
+        assert_eq!(
+            NonInteractiveCommand::new("true").parameters()["separateOutputStream"],
+            vec!["true"]
         );
         assert_eq!(
             NonInteractiveCommand::DOCUMENT_NAME,

@@ -41,6 +41,8 @@ pub enum Behaviour {
     /// (`agent/datachannel.go:251-252`). It opens with `start_publication`,
     /// which is how the gateway lets a client send on a fresh channel.
     ResumeEcho,
+    IdleResume,
+    PausedResume,
     /// Complete the handshake, then close the WebSocket.
     CloseAfterHandshake,
     /// Complete the handshake, stay open briefly, then close the WebSocket.
@@ -362,7 +364,7 @@ async fn serve<S>(
     let (mut sink, mut source) = ws.split();
     // A resumed channel continues the agent's numbering; any other connection is
     // a new data channel, whose counters `Initialize` sets to zero.
-    if behaviour != Behaviour::ResumeEcho {
+    if !matches!(behaviour, Behaviour::ResumeEcho | Behaviour::IdleResume) {
         sequence.store(0, std::sync::atomic::Ordering::Release);
     }
     macro_rules! next_sequence {
@@ -384,10 +386,22 @@ async fn serve<S>(
     }
 
     if behaviour == Behaviour::WaitForDisconnect {
-        while let Some(Ok(_)) = source.next().await {}
+        // Drain raw bytes. Polling tungstenite here would automatically
+        // answer Ping frames even though this fixture models a silent peer.
+        if let Ok(mut ws) = sink.reunite(source) {
+            let _ = tokio::io::copy(ws.get_mut(), &mut tokio::io::sink()).await;
+        }
         return;
     }
-    if behaviour == Behaviour::ResumeEcho {
+    if behaviour == Behaviour::PausedResume {
+        if sink
+            .send(Message::Text("pause_publication".into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    } else if behaviour == Behaviour::ResumeEcho {
         // No handshake on a resume, and the sequence counter is *not* reset —
         // both are what the agent does, and both are what the client has to
         // cope with. `start_publication` carries sequence 0 and a zeroed digest
@@ -401,7 +415,10 @@ async fn serve<S>(
         if sink.send(Message::Binary(open.serialize())).await.is_err() {
             return;
         }
-    } else if behaviour != Behaviour::LegacyNoHandshake {
+    } else if !matches!(
+        behaviour,
+        Behaviour::LegacyNoHandshake | Behaviour::IdleResume
+    ) {
         let session_type = match behaviour {
             Behaviour::SmuxEcho
             | Behaviour::SmuxDrop
@@ -437,7 +454,7 @@ async fn serve<S>(
         {
             return;
         }
-    } else {
+    } else if behaviour == Behaviour::LegacyNoHandshake {
         // A legacy agent just starts streaming.
         send(
             &mut sink,
@@ -455,9 +472,9 @@ async fn serve<S>(
         };
 
         match frame {
-            Message::Ping(_) => {
+            Message::Ping(payload) => {
                 observed.lock().await.pings += 1;
-                if sink.send(Message::Pong(Bytes::new())).await.is_err() {
+                if sink.send(Message::Pong(payload)).await.is_err() {
                     return;
                 }
             }
@@ -764,6 +781,7 @@ async fn serve<S>(
                             Behaviour::Echo
                                 | Behaviour::LegacyNoHandshake
                                 | Behaviour::ResumeEcho
+                                | Behaviour::IdleResume
                                 | Behaviour::EchoThenDrop
                         ) {
                             send(

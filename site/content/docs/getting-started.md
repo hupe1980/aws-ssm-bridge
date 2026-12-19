@@ -55,7 +55,10 @@ async fn main() -> aws_ssm_bridge::Result<std::process::ExitCode> {
 
 ## Running a single command
 
-Check that `AWS-StartNonInteractiveCommand` is available in your region.
+The helper sets `separateOutputStream=true` on `AWS-StartNonInteractiveCommand`.
+It combines stdout and stderr in arrival order and reads status separately.
+On Linux, use `sh -c 'exit 7'` to test a specific shell exit code.
+A bare `exit` is a shell built-in and may fail to start as a program.
 To use your own `NonInteractiveCommands` document with a `command` parameter,
 set `CommandOptions.document_name`. Enable separate output streams in the document
 for agents that support exit status reporting.

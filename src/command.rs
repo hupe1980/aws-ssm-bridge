@@ -107,6 +107,10 @@ impl SessionManager {
             }
             document.name = name;
         }
+        // Custom documents need only accept the command parameter.
+        if document.name != NonInteractiveCommand::DOCUMENT_NAME {
+            document.parameters.remove("separateOutputStream");
+        }
         config.document = Some(document);
         let session = self.start_session(config).await?;
         let mut guard = self.guard(session.id());

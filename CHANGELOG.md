@@ -25,6 +25,8 @@ While the version stays below `1.0.0`, a minor bump may contain breaking changes
 
 ### Fixed
 
+- Request separate output and status on the AWS command document. Recognize already-ended sessions during cleanup after a remote close.
+- Resume idle shells even when the gateway sends no new publication signal.
 - Read the SSM agent’s `EXIT_CODE: N` status frame. Reject conflicting statuses, sequence gaps and abnormal closes.
 - Preserve early output and release ownership across disconnects. Count buffered retransmissions once.
 

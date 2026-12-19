@@ -271,3 +271,27 @@ async fn zero_status_does_not_hide_missing_bytes_or_abnormal_close() {
         assert_eq!(api.calls().await.terminated.len(), 1);
     }
 }
+
+#[tokio::test]
+async fn retired_command_is_released_but_denial_is_visible() {
+    use common::ssm_api::Resumable;
+    for response in [Resumable::AlreadyEnded, Resumable::DenyRelease] {
+        let gateway = MockGateway::start(Behaviour::Command(b"", Some(0), false)).await;
+        let api = MockSsmApi::with_resume(gateway.url(), response).await;
+        let manager = manager_for(&api);
+        let result = manager
+            .run_command_with(config(), "true", CommandOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.success(), response == Resumable::AlreadyEnded);
+        if response == Resumable::DenyRelease {
+            assert!(
+                matches!(result.cleanup_error, Some(aws_ssm_bridge::Error::Aws {code: Some(code), ..}) if code == "AccessDeniedException")
+            );
+        }
+    }
+    let gateway = MockGateway::start(Behaviour::WaitForDisconnect).await;
+    let api = MockSsmApi::with_resume(gateway.url(), Resumable::AlreadyEnded).await;
+    let session = manager_for(&api).start_session(config()).await.unwrap();
+    assert!(session.terminate().await.is_err());
+}

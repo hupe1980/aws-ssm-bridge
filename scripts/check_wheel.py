@@ -83,6 +83,7 @@ if __name__ == "__main__":
             assert server.calls == ["StartSession", "TerminateSession"] * REQUESTS
             assert len({r["Target"] for r in server.requests[::2]}) == REQUESTS
             assert server.requests[0]["DocumentName"] == "AWS-StartNonInteractiveCommand"
+            assert server.requests[0]["Parameters"]["separateOutputStream"] == ["true"]
             for request in server.requests[2::2]:
                 assert request["DocumentName"] == "Team-Command"
                 assert request["Parameters"] == {"command": ["COMMAND_CANARY"]}

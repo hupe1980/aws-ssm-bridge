@@ -51,6 +51,7 @@ pub enum Resumable {
     Denied,
     DenyReplacement,
     DenyRelease,
+    AlreadyEnded,
     RefusedUrl,
 }
 
@@ -172,7 +173,7 @@ async fn handle(
         calls.lock().await.resumed.push(session_id.clone());
         match resumable {
             // A fresh token for the *same* session: the remote process lives on.
-            Resumable::Yes | Resumable::DenyRelease => serde_json::json!({
+            Resumable::Yes | Resumable::DenyRelease | Resumable::AlreadyEnded => serde_json::json!({
                 "SessionId": session_id,
                 "StreamUrl": gateway_url,
                 "TokenValue": "mock-resume-token",
@@ -192,7 +193,10 @@ async fn handle(
     } else if head.contains("amazonssm.terminatesession") {
         let session_id = session_id_from(&body);
         calls.lock().await.terminated.push(session_id.clone());
-        if resumable == Resumable::DenyRelease {
+        if resumable == Resumable::AlreadyEnded {
+            status = "400 Bad Request";
+            serde_json::json!({"__type":"ValidationException","message":"Session is not in a valid state"})
+        } else if resumable == Resumable::DenyRelease {
             status = "403 Forbidden";
             serde_json::json!({"__type":"AccessDeniedException","message":"PEER_CANARY"})
         } else {

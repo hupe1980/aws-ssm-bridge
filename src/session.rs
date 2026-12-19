@@ -623,7 +623,7 @@ pub struct Session {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     initial_output: Mutex<Option<OutputStream>>,
     ready_deadline: tokio::time::Instant,
-    released: tokio::sync::OnceCell<std::result::Result<(), String>>,
+    released: tokio::sync::OnceCell<Result<()>>,
     disarmed: AtomicBool,
 }
 
@@ -965,13 +965,23 @@ impl Session {
                 }
                 if !self.disarmed.load(Ordering::Acquire) {
                     if let Some(ssm) = &self.ssm {
-                        return release(ssm, self.id()).await.map_err(|e| e.to_string());
+                        let ended =
+                            matches!(self.close_reason(), Some(CloseReason::AgentClosed { .. }));
+                        return release(ssm, self.id(), ended).await;
                     }
                 }
                 Ok(())
             })
             .await;
-        outcome.clone().map_err(Error::aws)
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(Error::Timeout(duration)) => Err(Error::Timeout(*duration)),
+            Err(Error::Aws { message, code }) => Err(Error::Aws {
+                message: message.clone(),
+                code: code.clone(),
+            }),
+            Err(error) => Err(Error::aws(error.to_string())),
+        }
     }
 
     pub(crate) fn disarm_termination(&self) {
@@ -979,13 +989,25 @@ impl Session {
     }
 }
 
-async fn release(ssm: &aws_sdk_ssm::Client, id: &str) -> Result<()> {
+async fn release(ssm: &aws_sdk_ssm::Client, id: &str, agent_closed: bool) -> Result<()> {
+    use aws_smithy_types::error::metadata::ProvideErrorMetadata;
     let budget = Duration::from_secs(5);
-    tokio::time::timeout(budget, ssm.terminate_session().session_id(id).send())
+    match tokio::time::timeout(budget, ssm.terminate_session().session_id(id).send())
         .await
         .map_err(|_| Error::Timeout(budget))?
-        .map_err(|e| Error::from(e).operation("TerminateSession"))?;
-    Ok(())
+    {
+        Ok(_) => Ok(()),
+        // A short command can finish and retire its AWS session before our
+        // TerminateSession arrives. Never suppress other validation failures.
+        Err(e)
+            if agent_closed
+                && e.code() == Some("ValidationException")
+                && e.message() == Some("Session is not in a valid state") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(Error::from(e).operation("TerminateSession")),
+    }
 }
 
 // Cancellation after receiving an ID must not leave the remote session unattended.
@@ -999,7 +1021,7 @@ impl Drop for PendingStart<'_> {
         if let (Some(id), Ok(rt)) = (self.id.take(), tokio::runtime::Handle::try_current()) {
             let client = Arc::clone(self.client);
             rt.spawn(async move {
-                if release(&client, &id).await.is_err() {
+                if release(&client, &id, false).await.is_err() {
                     warn!("cancelled start could not release the AWS session");
                 }
             });
@@ -1194,7 +1216,7 @@ impl SessionManager {
                 Ok(session)
             }
             Err(primary) => {
-                let cleanup = release(&self.ssm, &session_id).await;
+                let cleanup = release(&self.ssm, &session_id, false).await;
                 pending.id = None;
                 match cleanup {
                     Ok(()) => Err(primary),

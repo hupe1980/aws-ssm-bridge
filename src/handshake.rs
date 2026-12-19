@@ -396,6 +396,9 @@ impl HandshakeHandler {
         }
 
         info!(
+            agent_version = %if request.agent_version.len() <= 32 && request.agent_version.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+                &request.agent_version
+            } else { "unknown" },
             actions = request.requested_client_actions.len(),
             "processing agent handshake request"
         );

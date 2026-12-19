@@ -49,7 +49,7 @@ pass() { printf '\033[32mok\033[0m   %s\n' "$1"; }
 
 # The signing line is DEBUG; without it a successful run cannot be told apart
 # from one that silently fell back to an unsigned upgrade.
-export RUST_LOG="${RUST_LOG:-aws_ssm_bridge=debug}"
+export RUST_LOG="aws_ssm_bridge=debug"
 
 # Without this the tracing output carries ANSI escapes *inside* field names, so
 # `status=101` never appears literally and every assertion below fails. A
@@ -63,7 +63,7 @@ cargo build --quiet --examples --features "$FEATURES"
 # 1. Shell session
 # ---------------------------------------------------------------------------
 step "Shell session against $TARGET"
-./target/debug/examples/shell "$TARGET" "echo $SENTINEL" >"$WORK/shell.log" 2>&1 \
+./target/debug/examples/shell "$TARGET" "printf 'live-%s\n' '${SENTINEL#live-}'" >"$WORK/shell.log" 2>&1 \
   || fail "the shell example exited non-zero"
 
 grep -q "data channel upgrade signed" "$WORK/shell.log" \

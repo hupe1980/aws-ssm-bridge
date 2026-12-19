@@ -23,7 +23,8 @@ on your sessions. Replace the example ID with your own.
 
 ## Run a command
 
-The examples use `AWS-StartNonInteractiveCommand`. Check that the document
+The examples request exit status with `separateOutputStream=true` on
+`AWS-StartNonInteractiveCommand`. Check that the document
 exists in your region. For a custom `NonInteractiveCommands` document with
 a `command` parameter, set `CommandOptions.document_name` in Rust or pass
 `document_name=` in Python.
@@ -118,12 +119,13 @@ identity is bound to `release.yml` and the `crates-io` environment.
 
 ## Testing recovery
 
-For a disposable POSIX managed node, the opt-in test below opens one real
-session, interrupts the local connection three times and verifies the same
-shell state after each resume. It requires start, resume and terminate access.
+On a disposable POSIX managed node, the smoke test exercises signed sessions,
+port forwarding and concurrent shells. The recovery test interrupts one
+session three times and verifies the same shell state after each resume. It requires start, resume and terminate access.
 Run it only with an authorized test profile. The default tests stay offline.
 
 ```sh
+SSM_TARGET=i-… just live-smoke
 SSM_RECOVERY_TARGET=i-… cargo test --locked --lib live_resume_three_times -- --ignored --nocapture
 ```
 

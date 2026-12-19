@@ -281,7 +281,16 @@ async fn terminate_releases_the_session_through_the_api() {
 /// *outbound* one did.
 #[tokio::test]
 async fn a_disconnected_session_is_resumed_and_the_stream_continues() {
-    let gateway = MockGateway::scripted(vec![Behaviour::EchoThenDrop, Behaviour::ResumeEcho]).await;
+    verify_resume(Behaviour::ResumeEcho).await;
+}
+
+#[tokio::test]
+async fn idle_resume_without_publication_accepts_input_after_probe() {
+    verify_resume(Behaviour::IdleResume).await;
+}
+
+async fn verify_resume(behaviour: Behaviour) {
+    let gateway = MockGateway::scripted(vec![Behaviour::EchoThenDrop, behaviour]).await;
     let api = MockSsmApi::start(gateway.url()).await;
 
     let session = ReconnectingSession::connect_with(
@@ -676,8 +685,16 @@ async fn first_recovery_reader_gets_early_banner_exactly_once() {
 
 #[tokio::test]
 async fn stalled_resume_never_publishes_a_ready_generation() {
-    let gateway =
-        MockGateway::scripted(vec![Behaviour::EchoThenDrop, Behaviour::WaitForDisconnect]).await;
+    verify_unready(Behaviour::WaitForDisconnect).await;
+}
+
+#[tokio::test]
+async fn paused_resume_does_not_unlock_on_pong() {
+    verify_unready(Behaviour::PausedResume).await;
+}
+
+async fn verify_unready(behaviour: Behaviour) {
+    let gateway = MockGateway::scripted(vec![Behaviour::EchoThenDrop, behaviour]).await;
     let api = MockSsmApi::start(gateway.url()).await;
     let mut config = reconnect_config();
     config.recovery_timeout = Duration::from_millis(400);
